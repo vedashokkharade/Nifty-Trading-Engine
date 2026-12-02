@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 # PAGE CONFIGURATION
 # ----------------------------------------------------------------------
 st.set_page_config(
-    page_title="NIFTY 50 Quant & Options Engine",
+    page_title="NIFTY 50 Quant & Options Engine (v4.0)",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -48,39 +48,48 @@ def get_nifty_expiry(current_dt: datetime):
     return candidate_expiry
 
 # ----------------------------------------------------------------------
-# CLOSED-FORM BSM ENGINE (PRICE & GREEKS)
+# CLOSED-FORM BSM ENGINE (1ST & 2ND ORDER GREEKS: VANNA & CHARM)
 # ----------------------------------------------------------------------
 def bsm_full_metrics(S, K, T, sigma, option_type="CE", r=RISK_FREE_RATE):
     opt = option_type.upper()
     if sigma <= 0.001 or T <= 1e-7:
         intrinsic = max(S - K, 0.0) if opt == "CE" else max(K - S, 0.0)
         delta = (1.0 if S > K else 0.0) if opt == "CE" else (-1.0 if S < K else 0.0)
-        return intrinsic, delta, 0.0, 0.0, 0.0
+        return intrinsic, delta, 0.0, 0.0, 0.0, 0.0, 0.0
 
     tau = max(T, 1e-7)
     vol = max(sigma, 0.01)
 
     d1 = (np.log(S / K) + (r + 0.5 * vol**2) * tau) / (vol * np.sqrt(tau))
     d2 = d1 - vol * np.sqrt(tau)
+    pdf_d1 = norm.pdf(d1)
 
-    gamma = norm.pdf(d1) / (S * vol * np.sqrt(tau))
-    vega = S * norm.pdf(d1) * np.sqrt(tau) / 100.0
-    common_theta = -(S * norm.pdf(d1) * vol) / (2 * np.sqrt(tau))
+    gamma = pdf_d1 / (S * vol * np.sqrt(tau))
+    vega = S * pdf_d1 * np.sqrt(tau) / 100.0  # per 1% IV move
+    common_theta = -(S * pdf_d1 * vol) / (2.0 * np.sqrt(tau))
+
+    # Second-Order Cross Greeks:
+    # Vanna = dDelta / dSigma (scaled per 1% IV change = * 0.01)
+    vanna_1pct = -(pdf_d1 * d2 / vol) * 0.01
+
+    # Charm = -dDelta / dT (daily delta bleed = annual charm / 365)
+    common_charm = -pdf_d1 * ((r / (vol * np.sqrt(tau))) - (d2 / (2.0 * tau)))
 
     if opt == "CE":
         price = S * norm.cdf(d1) - K * np.exp(-r * tau) * norm.cdf(d2)
         delta = norm.cdf(d1)
         annual_theta = common_theta - r * K * np.exp(-r * tau) * norm.cdf(d2)
+        daily_charm = common_charm / 365.0
     else:
         price = K * np.exp(-r * tau) * norm.cdf(-d2) - S * norm.cdf(-d1)
         delta = norm.cdf(d1) - 1.0
         annual_theta = common_theta + r * K * np.exp(-r * tau) * norm.cdf(-d2)
+        daily_charm = (common_charm + r * norm.cdf(-d1)) / 365.0
 
     daily_theta = abs(annual_theta) / 365.0
-    return price, delta, gamma, vega, daily_theta
+    return price, delta, gamma, vega, daily_theta, vanna_1pct, daily_charm
 
 def bsm_vectorized_surface(S, K, T_grid, sigma_grid, option_type="CE", r=RISK_FREE_RATE):
-    """Vectorized BSM valuation for 2D Theta vs. IV-Crush surface grids."""
     T_safe = np.maximum(T_grid, 1e-7)
     vol_safe = np.maximum(sigma_grid, 1e-4)
 
@@ -97,15 +106,14 @@ def bsm_vectorized_surface(S, K, T_grid, sigma_grid, option_type="CE", r=RISK_FR
 @st.cache_data(ttl=30)
 def fetch_live_spot():
     try:
-        spot_df = yf.download("^NSEI", period="1d", interval="1m", progress=False)
+        spot_df = yf.download("^NSEI", period="5d", interval="1m", progress=False)
         if not spot_df.empty:
             return float(spot_df["Close"].squeeze().dropna().iloc[-1])
     except Exception:
         pass
-    return 25044.65
+    return 25366.40
 
 def generate_demo_chain(spot, T, r=RISK_FREE_RATE):
-    """Generates a realistic NIFTY weekly chain around live spot for public demo visitors."""
     atm = round(spot / 50) * 50
     strikes = np.arange(atm - 1000, atm + 1050, 50)
     np.random.seed(42)
@@ -168,31 +176,59 @@ atm_iv = (float(atm["CALL_IV"]) + float(atm["PUT_IV"])) / 2.0
 atm_iv = 14.5 if atm_iv <= 0 else atm_iv
 expected_move = spot * (atm_iv / 100.0) * np.sqrt(T)
 
-# Compute Greeks across entire chain
+# Compute 1st & 2nd Order Greeks across entire chain
 call_deltas, put_deltas, gammas, vegas, call_thetas = [], [], [], [], []
+call_vannas, put_vannas, call_charms, put_charms = [], [], [], []
+
 for _, row in chain.iterrows():
-    iv = max(row["CALL_IV"] if row["CALL_IV"] > 0 else atm_iv, 1.0) / 100.0
-    _, c_del, gam, veg, c_th = bsm_full_metrics(spot, row["STRIKE"], T, iv, "CE", r_rate)
-    _, p_del, _, _, _ = bsm_full_metrics(spot, row["STRIKE"], T, iv, "PE", r_rate)
+    c_iv = max(row["CALL_IV"] if row["CALL_IV"] > 0 else atm_iv, 1.0) / 100.0
+    p_iv = max(row["PUT_IV"] if row["PUT_IV"] > 0 else atm_iv, 1.0) / 100.0
+
+    _, c_del, gam, veg, c_th, c_van, c_chm = bsm_full_metrics(spot, row["STRIKE"], T, c_iv, "CE", r_rate)
+    _, p_del, _, _, _, p_van, p_chm = bsm_full_metrics(spot, row["STRIKE"], T, p_iv, "PE", r_rate)
+
     call_deltas.append(c_del)
     put_deltas.append(p_del)
     gammas.append(gam)
     vegas.append(veg)
     call_thetas.append(c_th)
+    call_vannas.append(c_van)
+    put_vannas.append(p_van)
+    call_charms.append(c_chm)
+    put_charms.append(p_chm)
 
 chain["CALL_DELTA"] = call_deltas
 chain["PUT_DELTA"] = put_deltas
 chain["GAMMA"] = gammas
 chain["VEGA"] = vegas
 chain["CALL_THETA"] = call_thetas
+chain["CALL_VANNA"] = call_vannas
+chain["PUT_VANNA"] = put_vannas
+chain["CALL_CHARM"] = call_charms
+chain["PUT_CHARM"] = put_charms
 
+# Dealer Exposure Aggregations (₹ Crores; Dealers = Long Calls, Short Puts)
 chain["CALL_GEX_CR"] = chain["CALL_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * NIFTY_LOT_SIZE / 1e7
 chain["PUT_GEX_CR"] = -chain["PUT_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * NIFTY_LOT_SIZE / 1e7
 chain["NET_GEX_CR"] = chain["CALL_GEX_CR"] + chain["PUT_GEX_CR"]
 chain["DEX_CR"] = (chain["CALL_OI"] * chain["CALL_DELTA"] + chain["PUT_OI"] * chain["PUT_DELTA"]) * spot * NIFTY_LOT_SIZE / 1e7
 
+# VEX: Dealer delta notional change (₹ Cr) per -1% IV drop (IV crush)
+# Dealer position = +CALL_OI - PUT_OI. A -1% IV drop changes delta by -Vanna_1pct.
+chain["CALL_VEX_CR"] = -chain["CALL_OI"] * chain["CALL_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
+chain["PUT_VEX_CR"] = chain["PUT_OI"] * chain["PUT_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
+chain["NET_VEX_CR"] = chain["CALL_VEX_CR"] + chain["PUT_VEX_CR"]
+
+# CEX: Dealer delta notional drift (₹ Cr) per 1 elapsed day toward expiry
+chain["CALL_CEX_CR"] = chain["CALL_OI"] * chain["CALL_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
+chain["PUT_CEX_CR"] = -chain["PUT_OI"] * chain["PUT_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
+chain["NET_CEX_CR"] = chain["CALL_CEX_CR"] + chain["PUT_CEX_CR"]
+
 gex_total = round(chain["NET_GEX_CR"].sum(), 2)
 dex_total = round(chain["DEX_CR"].sum(), 2)
+vex_total = round(chain["NET_VEX_CR"].sum(), 2)
+cex_total = round(chain["NET_CEX_CR"].sum(), 2)
+
 call_wall = chain.loc[chain["CALL_GEX_CR"].idxmax(), "STRIKE"]
 put_wall = chain.loc[chain["PUT_GEX_CR"].abs().idxmax(), "STRIKE"]
 
@@ -203,36 +239,37 @@ gamma_flip = sorted_chain.loc[sign_changes[0], "STRIKE"] if len(sign_changes) > 
 # ----------------------------------------------------------------------
 # HEADER & TOP KPIS
 # ----------------------------------------------------------------------
-st.title("NIFTY 50 Quant, Gamma Exposure & Erosion Engine")
+st.title("NIFTY 50 Quant, Gamma Exposure & Erosion Engine (v4.0)")
 st.caption(f"Active Expiry: **{expiry_date.strftime('%d %b %Y')}** ({days_to_expiry} DTE) | Last Updated: {now.strftime('%H:%M:%S IST')}")
 
-c1, c2, c3, c4, c5 = st.columns(5)
+c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("NIFTY Spot", f"₹{spot:,.2f}", f"ATM: {atm_strike:.0f}")
 c2.metric("Net Dealer GEX", f"₹{gex_total:,.2f} Cr", "Long Gamma" if gex_total > 0 else "Short Gamma")
 c3.metric("Dealer Delta (DEX)", f"₹{dex_total:,.2f} Cr", f"PCR: {pcr:.2f}")
-c4.metric("Expected Move", f"±{expected_move:.1f} pts", f"ATM IV: {atm_iv:.2f}%")
-c5.metric("Call / Put Walls", f"{call_wall:.0f} / {put_wall:.0f}", f"Flip: {gamma_flip:.0f}" if pd.notna(gamma_flip) else "Flip: N/A")
+c4.metric("Vanna Flow (-1% IV)", f"₹{vex_total:+,.2f} Cr", "IV-Crush Tailwind" if vex_total > 0 else "IV-Crush Headwind")
+c5.metric("Charm Drift (1D)", f"₹{cex_total:+,.2f} Cr", "Time-Drift Buy" if cex_total > 0 else "Time-Drift Sell")
+c6.metric("Call / Put Walls", f"{call_wall:.0f} / {put_wall:.0f}", f"Flip: {gamma_flip:.0f}" if pd.notna(gamma_flip) else "Flip: N/A")
 
 st.divider()
 
 # ----------------------------------------------------------------------
-# TABS: 1. DEALER GEX | 2. THETA EROSION | 3. THETA VS IV-CRUSH CROSSOVER
+# TABS
 # ----------------------------------------------------------------------
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "Dealer Gamma Exposure (GEX)",
     "Theta Erosion & Expiry Simulator",
-    "Theta vs. IV-Crush Crossover"
+    "Theta vs. IV-Crush Crossover",
+    "Vanna & Charm Dealer Flows"
 ])
 
 strike_list = sorted(chain["STRIKE"].unique().tolist())
 default_strike_idx = strike_list.index(atm_strike) if atm_strike in strike_list else len(strike_list) // 2
+window = chain[(chain["STRIKE"] >= spot - strike_window) & (chain["STRIKE"] <= spot + strike_window)].copy()
 
 # ======================================================================
 # TAB 1: DEALER GEX PROFILE
 # ======================================================================
 with tab1:
-    window = chain[(chain["STRIKE"] >= spot - strike_window) & (chain["STRIKE"] <= spot + strike_window)].copy()
-
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 8), sharex=True, gridspec_kw={'height_ratios': [2, 1.2]})
     plt.style.use("dark_background")
     fig.patch.set_facecolor("#0e1117")
@@ -267,8 +304,8 @@ with tab1:
     st.pyplot(fig)
 
     st.subheader("Strike-by-Strike Greeks & Dealer Exposure Table")
-    display_cols = ["STRIKE", "CALL_OI", "PUT_OI", "CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "GAMMA", "CALL_GEX_CR", "PUT_GEX_CR", "NET_GEX_CR", "DEX_CR"]
-    st.dataframe(window[display_cols].style.format("{:.2f}", subset=["CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "CALL_GEX_CR", "PUT_GEX_CR", "NET_GEX_CR", "DEX_CR"]), use_container_width=True)
+    display_cols = ["STRIKE", "CALL_OI", "PUT_OI", "CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "GAMMA", "NET_GEX_CR", "DEX_CR", "NET_VEX_CR", "NET_CEX_CR"]
+    st.dataframe(window[display_cols].style.format("{:.2f}", subset=["CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "NET_GEX_CR", "DEX_CR", "NET_VEX_CR", "NET_CEX_CR"]), use_container_width=True)
 
     csv_data = chain.to_csv(index=False).encode("utf-8")
     st.download_button("Download EOD Settled Chain (CSV)", data=csv_data, file_name=f"nifty_eod_chain_{now.strftime('%Y-%m-%d')}.csv", mime="text/csv")
@@ -304,7 +341,7 @@ with tab2:
 
     sim_T = sim_dte / 365.0
     sim_vol = sim_iv / 100.0
-    bs_fair, sim_delta, sim_gamma, sim_vega, true_daily_theta = bsm_full_metrics(spot, selected_strike, sim_T, sim_vol, opt_type, r_rate)
+    bs_fair, sim_delta, sim_gamma, sim_vega, true_daily_theta, _, _ = bsm_full_metrics(spot, selected_strike, sim_T, sim_vol, opt_type, r_rate)
 
     intrinsic_now = max(spot - selected_strike, 0.0) if opt_type == "CE" else max(selected_strike - spot, 0.0)
     extrinsic_now = max(sim_premium - intrinsic_now, 0.0)
@@ -423,7 +460,7 @@ with tab3:
 
     xo_T0 = max(xo_dte / 365.0, 1e-6)
     xo_sigma0 = xo_iv / 100.0
-    p0, _, _, vega0, theta0 = bsm_full_metrics(spot, xo_strike, xo_T0, xo_sigma0, xo_opt, r_rate)
+    p0, _, _, vega0, theta0, _, _ = bsm_full_metrics(spot, xo_strike, xo_T0, xo_sigma0, xo_opt, r_rate)
     instant_iv_hurdle = theta0 / max(vega0, 1e-6)
 
     xk1, xk2, xk3, xk4 = st.columns(4)
@@ -513,6 +550,67 @@ with tab3:
 
     st.markdown("#### Session Milestone Crossover Schedule")
     st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+# ======================================================================
+# TAB 4: VANNA & CHARM DEALER FLOWS (2ND-ORDER RE-HEDGING)
+# ======================================================================
+with tab4:
+    st.subheader("Second-Order Dealer Flows: Vanna (VEX) & Charm (CEX)")
+    st.caption("Models mechanical dealer futures re-hedging triggered by Implied Volatility compression (Vanna) and clock decay toward expiry (Charm).")
+
+    vk1, vk2, vk3 = st.columns(3)
+    vk1.metric(
+        "Net Vanna Flow (-1% IV Crush)",
+        f"₹{vex_total:+,.2f} Cr",
+        "Bullish Dealer Buying on IV Drop" if vex_total > 0 else "Bearish Dealer Selling on IV Drop"
+    )
+    vk2.metric(
+        "Net Charm Drift (Per 1D Elapsed)",
+        f"₹{cex_total:+,.2f} Cr",
+        "Upward Pinning Drift Into Close" if cex_total > 0 else "Downward Pinning Drift Into Close"
+    )
+    combined_quiet_flow = round(vex_total + cex_total, 2)
+    vk3.metric(
+        "Combined Quiet-Day Flow (-1% IV + 1D)",
+        f"₹{combined_quiet_flow:+,.2f} Cr",
+        "Net Mechanical Dealer Hedge Flow"
+    )
+
+    fig_vc, (vax1, vax2) = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
+    plt.style.use("dark_background")
+    fig_vc.patch.set_facecolor("#0e1117")
+    vax1.set_facecolor("#0e1117")
+    vax2.set_facecolor("#0e1117")
+
+    # Top Panel: Dealer Vanna Exposure by Strike
+    vax1.bar(window["STRIKE"], window["NET_VEX_CR"], width=30,
+             color=np.where(window["NET_VEX_CR"] >= 0, "#00E676", "#FF5252"), alpha=0.85,
+             label="Net Vanna Flow (₹ Cr per -1% IV Crush)")
+    vax1.axhline(0, color="gray", linewidth=1)
+    vax1.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:.1f}")
+    vax1.set_title("Dealer Vanna Flow by Strike (Mechanical Hedge Flow on -1% IV Crush)", fontsize=12, fontweight="bold", color="white")
+    vax1.set_ylabel("Vanna Flow (₹ Cr)", color="lightgray")
+    vax1.grid(True, linestyle="--", alpha=0.2)
+    vax1.legend(loc="upper left", framealpha=0.3)
+
+    # Bottom Panel: Dealer Charm Exposure by Strike
+    vax2.bar(window["STRIKE"], window["NET_CEX_CR"], width=30,
+             color=np.where(window["NET_CEX_CR"] >= 0, "#40C4FF", "#FFAB40"), alpha=0.85,
+             label="Net Charm Drift (₹ Cr per 1 Day Elapsed)")
+    vax2.axhline(0, color="gray", linewidth=1)
+    vax2.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:.1f}")
+    vax2.set_title("Dealer Charm Flow by Strike (Mechanical Delta Decay Drift Over Time)", fontsize=12, fontweight="bold", color="white")
+    vax2.set_xlabel("Strike Price", fontsize=11, color="lightgray")
+    vax2.set_ylabel("Charm Drift (₹ Cr)", color="lightgray")
+    vax2.grid(True, linestyle="--", alpha=0.2)
+    vax2.legend(loc="upper left", framealpha=0.3)
+
+    plt.tight_layout()
+    st.pyplot(fig_vc)
+
+    st.markdown("#### Strike-Level Vanna & Charm Exposure Breakdown")
+    vc_cols = ["STRIKE", "CALL_OI", "PUT_OI", "CALL_VANNA", "PUT_VANNA", "NET_VEX_CR", "CALL_CHARM", "PUT_CHARM", "NET_CEX_CR"]
+    st.dataframe(window[vc_cols].style.format("{:.4f}", subset=["CALL_VANNA", "PUT_VANNA", "CALL_CHARM", "PUT_CHARM"]).format("{:.2f}", subset=["NET_VEX_CR", "NET_CEX_CR"]), use_container_width=True, hide_index=True)
 
 if auto_refresh:
     import time
