@@ -239,7 +239,7 @@ gamma_flip = sorted_chain.loc[sign_changes[0], "STRIKE"] if len(sign_changes) > 
 # ----------------------------------------------------------------------
 # HEADER & TOP KPIS
 # ----------------------------------------------------------------------
-st.title("NIFTY 50 Quant, Gamma Exposure & Erosion Engine (v4.0)")
+st.title("NIFTY 50 Trading Engine")
 st.caption(f"Active Expiry: **{expiry_date.strftime('%d %b %Y')}** ({days_to_expiry} DTE) | Last Updated: {now.strftime('%H:%M:%S IST')}")
 
 c1, c2, c3, c4, c5, c6 = st.columns(6)
