@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 # PAGE CONFIGURATION
 # ----------------------------------------------------------------------
 st.set_page_config(
-    page_title="NIFTY 50 Quant & Options Engine (v4.0)",
+    page_title="NIFTY 50 Quant & Options Engine",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
