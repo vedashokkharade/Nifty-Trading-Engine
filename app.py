@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import matplotlib.pyplot as plt
+import seaborn as sns
 from scipy.stats import norm
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -65,14 +66,11 @@ def bsm_full_metrics(S, K, T, sigma, option_type="CE", r=RISK_FREE_RATE):
     pdf_d1 = norm.pdf(d1)
 
     gamma = pdf_d1 / (S * vol * np.sqrt(tau))
-    vega = S * pdf_d1 * np.sqrt(tau) / 100.0  # per 1% IV move
+    vega = S * pdf_d1 * np.sqrt(tau) / 100.0
     common_theta = -(S * pdf_d1 * vol) / (2.0 * np.sqrt(tau))
 
-    # Second-Order Cross Greeks:
-    # Vanna = dDelta / dSigma (scaled per 1% IV change = * 0.01)
+    # Second-Order Cross Greeks
     vanna_1pct = -(pdf_d1 * d2 / vol) * 0.01
-
-    # Charm = -dDelta / dT (daily delta bleed = annual charm / 365)
     common_charm = -pdf_d1 * ((r / (vol * np.sqrt(tau))) - (d2 / (2.0 * tau)))
 
     if opt == "CE":
@@ -101,7 +99,7 @@ def bsm_vectorized_surface(S, K, T_grid, sigma_grid, option_type="CE", r=RISK_FR
     return K * np.exp(-r * T_safe) * norm.cdf(-d2) - S * norm.cdf(-d1)
 
 # ----------------------------------------------------------------------
-# LIVE SPOT & CHAIN LOADER
+# LIVE SPOT, HISTORICAL DATA & RAW NSE CSV AUTO-PARSER
 # ----------------------------------------------------------------------
 @st.cache_data(ttl=30)
 def fetch_live_spot():
@@ -111,7 +109,58 @@ def fetch_live_spot():
             return float(spot_df["Close"].squeeze().dropna().iloc[-1])
     except Exception:
         pass
-    return 25366.40
+    return 25614.85
+
+@st.cache_data(ttl=3600)
+def fetch_historical_nifty():
+    try:
+        hist = yf.download("^NSEI", period="5y", auto_adjust=True, progress=False)
+        if not hist.empty:
+            close_ser = hist["Close"].squeeze().dropna()
+            return pd.DataFrame({"DATE": close_ser.index, "CLOSE": close_ser.values})
+    except Exception:
+        pass
+    return pd.DataFrame()
+
+def load_option_chain_csv(uploaded_file) -> tuple[pd.DataFrame, str]:
+    """Auto-detects and parses both pre-cleaned CSVs and raw 23-column NSE website exports."""
+    uploaded_file.seek(0)
+    raw_df = pd.read_csv(uploaded_file)
+
+    # Case 1: Already cleaned CSV containing STRIKE, CALL_OI, PUT_OI
+    if "STRIKE" in raw_df.columns and "CALL_OI" in raw_df.columns and "PUT_OI" in raw_df.columns:
+        df = raw_df.replace([np.inf, -np.inf], np.nan).fillna(0)
+        return df, "Cleaned Option Chain CSV"
+
+    # Case 2: Raw NSE Option Chain CSV export (2 header rows + 23 columns)
+    uploaded_file.seek(0)
+    nse_df = pd.read_csv(uploaded_file, skiprows=2, header=None)
+    if nse_df.shape[1] >= 22:
+        nse_df = nse_df.iloc[:, :23]
+        col_names = [
+            "CALL_EXTRA", "CALL_OI", "CALL_CHG_OI", "CALL_VOLUME", "CALL_IV", "CALL_LTP",
+            "CALL_CHG", "CALL_BID_QTY", "CALL_BID", "CALL_ASK", "CALL_ASK_QTY",
+            "STRIKE",
+            "PUT_BID_QTY", "PUT_BID", "PUT_ASK", "PUT_ASK_QTY", "PUT_CHG", "PUT_LTP",
+            "PUT_IV", "PUT_VOLUME", "PUT_CHG_OI", "PUT_OI", "PUT_EXTRA"
+        ]
+        nse_df.columns = col_names[:nse_df.shape[1]]
+
+        for col in nse_df.columns:
+            nse_df[col] = (
+                nse_df[col]
+                .astype(str)
+                .str.replace(",", "", regex=False)
+                .str.replace("%", "", regex=False)
+                .str.strip()
+            )
+            nse_df[col] = pd.to_numeric(nse_df[col], errors="coerce")
+
+        nse_df = nse_df.dropna(subset=["STRIKE"]).drop(columns=["CALL_EXTRA", "PUT_EXTRA"], errors="ignore")
+        nse_df = nse_df.replace([np.inf, -np.inf], np.nan).fillna(0).reset_index(drop=True)
+        return nse_df, "Raw NSE Option Chain CSV (Auto-Parsed)"
+
+    raise ValueError("Unrecognized CSV format. Please upload a raw NSE option chain CSV or cleaned chain CSV.")
 
 def generate_demo_chain(spot, T, r=RISK_FREE_RATE):
     atm = round(spot / 50) * 50
@@ -132,19 +181,19 @@ def generate_demo_chain(spot, T, r=RISK_FREE_RATE):
         "STRIKE": strikes,
         "CALL_OI": call_oi,
         "PUT_OI": put_oi,
-        "CALL_CHG_OI": np.random.randint(-10000, 25000, len(strikes)),
-        "PUT_CHG_OI": np.random.randint(-10000, 25000, len(strikes)),
+        "CALL_CHG_OI": np.random.randint(-15000, 35000, len(strikes)),
+        "PUT_CHG_OI": np.random.randint(-15000, 35000, len(strikes)),
         "CALL_IV": np.round(call_iv, 2),
         "PUT_IV": np.round(put_iv, 2),
         "CALL_LTP": np.round(call_ltp, 2),
         "PUT_LTP": np.round(put_ltp, 2)
-    })
+    }), "BSM-Calibrated Demo Chain"
 
 # ----------------------------------------------------------------------
 # SIDEBAR CONTROLS
 # ----------------------------------------------------------------------
 st.sidebar.header("Engine Controls")
-uploaded_file = st.sidebar.file_uploader("Upload NSE Option Chain CSV (Optional)", type=["csv"])
+uploaded_file = st.sidebar.file_uploader("Upload Raw or Cleaned NSE CSV", type=["csv"])
 auto_refresh = st.sidebar.toggle("Live Market Auto-Refresh (30s)", value=False)
 strike_window = st.sidebar.slider("Strike Window (± Points from Spot)", 500, 2000, 1000, step=100)
 
@@ -163,17 +212,29 @@ seconds_to_expiry = max((expiry_dt - now).total_seconds(), 3600.0)
 T = seconds_to_expiry / (365.25 * 86400.0)
 
 if uploaded_file is not None:
-    chain = pd.read_csv(uploaded_file).replace([np.inf, -np.inf], np.nan).fillna(0)
+    try:
+        chain, data_source_label = load_option_chain_csv(uploaded_file)
+    except Exception as e:
+        st.sidebar.error(str(e))
+        chain, data_source_label = generate_demo_chain(spot, T, r_rate)
 else:
-    chain = generate_demo_chain(spot, T, r_rate)
+    chain, data_source_label = generate_demo_chain(spot, T, r_rate)
+
+# Ensure optional OI change columns exist
+if "CALL_CHG_OI" not in chain.columns:
+    chain["CALL_CHG_OI"] = 0
+if "PUT_CHG_OI" not in chain.columns:
+    chain["PUT_CHG_OI"] = 0
 
 chain["DISTANCE"] = (chain["STRIKE"] - spot).abs()
 atm = chain.loc[chain["DISTANCE"].idxmin()]
 atm_strike = float(atm["STRIKE"])
 
 pcr = chain["PUT_OI"].sum() / max(chain["CALL_OI"].sum(), 1)
+chg_pcr = chain["PUT_CHG_OI"].sum() / max(abs(chain["CALL_CHG_OI"].sum()), 1)
 atm_iv = (float(atm["CALL_IV"]) + float(atm["PUT_IV"])) / 2.0
 atm_iv = 14.5 if atm_iv <= 0 else atm_iv
+atm_straddle = float(atm.get("CALL_LTP", 0.0)) + float(atm.get("PUT_LTP", 0.0))
 expected_move = spot * (atm_iv / 100.0) * np.sqrt(T)
 
 # Compute 1st & 2nd Order Greeks across entire chain
@@ -213,13 +274,11 @@ chain["PUT_GEX_CR"] = -chain["PUT_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * NIF
 chain["NET_GEX_CR"] = chain["CALL_GEX_CR"] + chain["PUT_GEX_CR"]
 chain["DEX_CR"] = (chain["CALL_OI"] * chain["CALL_DELTA"] + chain["PUT_OI"] * chain["PUT_DELTA"]) * spot * NIFTY_LOT_SIZE / 1e7
 
-# VEX: Dealer delta notional change (₹ Cr) per -1% IV drop (IV crush)
-# Dealer position = +CALL_OI - PUT_OI. A -1% IV drop changes delta by -Vanna_1pct.
+# VEX & CEX
 chain["CALL_VEX_CR"] = -chain["CALL_OI"] * chain["CALL_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
 chain["PUT_VEX_CR"] = chain["PUT_OI"] * chain["PUT_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
 chain["NET_VEX_CR"] = chain["CALL_VEX_CR"] + chain["PUT_VEX_CR"]
 
-# CEX: Dealer delta notional drift (₹ Cr) per 1 elapsed day toward expiry
 chain["CALL_CEX_CR"] = chain["CALL_OI"] * chain["CALL_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
 chain["PUT_CEX_CR"] = -chain["PUT_OI"] * chain["PUT_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
 chain["NET_CEX_CR"] = chain["CALL_CEX_CR"] + chain["PUT_CEX_CR"]
@@ -240,7 +299,10 @@ gamma_flip = sorted_chain.loc[sign_changes[0], "STRIKE"] if len(sign_changes) > 
 # HEADER & TOP KPIS
 # ----------------------------------------------------------------------
 st.title("NIFTY 50 Trading Engine")
-st.caption(f"Active Expiry: **{expiry_date.strftime('%d %b %Y')}** ({days_to_expiry} DTE) | Last Updated: {now.strftime('%H:%M:%S IST')}")
+st.caption(
+    f"Active Expiry: **{expiry_date.strftime('%d %b %Y')}** ({days_to_expiry} DTE) | "
+    f"Feed: **{data_source_label}** | Last Updated: {now.strftime('%H:%M:%S IST')}"
+)
 
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("NIFTY Spot", f"₹{spot:,.2f}", f"ATM: {atm_strike:.0f}")
@@ -255,11 +317,12 @@ st.divider()
 # ----------------------------------------------------------------------
 # TABS
 # ----------------------------------------------------------------------
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "Dealer Gamma Exposure (GEX)",
     "Theta Erosion & Expiry Simulator",
     "Theta vs. IV-Crush Crossover",
-    "Vanna & Charm Dealer Flows"
+    "Vanna & Charm Dealer Flows",
+    "Volatility Cone & OI Heatmap"
 ])
 
 strike_list = sorted(chain["STRIKE"].unique().tolist())
@@ -552,7 +615,7 @@ with tab3:
     st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
 # ======================================================================
-# TAB 4: VANNA & CHARM DEALER FLOWS (2ND-ORDER RE-HEDGING)
+# TAB 4: VANNA & CHARM DEALER FLOWS
 # ======================================================================
 with tab4:
     st.subheader("Second-Order Dealer Flows: Vanna (VEX) & Charm (CEX)")
@@ -582,7 +645,6 @@ with tab4:
     vax1.set_facecolor("#0e1117")
     vax2.set_facecolor("#0e1117")
 
-    # Top Panel: Dealer Vanna Exposure by Strike
     vax1.bar(window["STRIKE"], window["NET_VEX_CR"], width=30,
              color=np.where(window["NET_VEX_CR"] >= 0, "#00E676", "#FF5252"), alpha=0.85,
              label="Net Vanna Flow (₹ Cr per -1% IV Crush)")
@@ -593,7 +655,6 @@ with tab4:
     vax1.grid(True, linestyle="--", alpha=0.2)
     vax1.legend(loc="upper left", framealpha=0.3)
 
-    # Bottom Panel: Dealer Charm Exposure by Strike
     vax2.bar(window["STRIKE"], window["NET_CEX_CR"], width=30,
              color=np.where(window["NET_CEX_CR"] >= 0, "#40C4FF", "#FFAB40"), alpha=0.85,
              label="Net Charm Drift (₹ Cr per 1 Day Elapsed)")
@@ -612,7 +673,44 @@ with tab4:
     vc_cols = ["STRIKE", "CALL_OI", "PUT_OI", "CALL_VANNA", "PUT_VANNA", "NET_VEX_CR", "CALL_CHARM", "PUT_CHARM", "NET_CEX_CR"]
     st.dataframe(window[vc_cols].style.format("{:.4f}", subset=["CALL_VANNA", "PUT_VANNA", "CALL_CHARM", "PUT_CHARM"]).format("{:.2f}", subset=["NET_VEX_CR", "NET_CEX_CR"]), use_container_width=True, hide_index=True)
 
-if auto_refresh:
-    import time
-    time.sleep(30)
-    st.rerun()
+# ======================================================================
+# TAB 5: 5-YEAR VOLATILITY CONE & OI CHANGE HEATMAP
+# ======================================================================
+with tab5:
+    st.subheader("5-Year NIFTY Volatility Cone & Intraday OI Change Heatmap")
+    st.caption("Benchmarks live ATM Implied Volatility against 5-year realized volatility quantiles and maps strike-level Open Interest flows.")
+
+    hist_df = fetch_historical_nifty()
+
+    col_v1, col_v2 = st.columns([1.15, 1])
+
+    with col_v1:
+        st.markdown("#### 5-Year Realized Volatility Cone vs. Live ATM IV")
+        if not hist_df.empty and len(hist_df) > 65:
+            hist_df = hist_df.copy()
+            hist_df["RET"] = np.log(hist_df["CLOSE"] / hist_df["CLOSE"].shift(1))
+            periods = [5, 10, 20, 30, 60]
+            cone_rows = []
+            for p in periods:
+                rv = (hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna()
+                pct_rank = float((rv < atm_iv).mean() * 100.0)
+                cone_rows.append({
+                    "Tenor (Days)": p,
+                    "Min RV (%)": round(float(rv.min()), 2),
+                    "25th Pct (%)": round(float(rv.quantile(0.25)), 2),
+                    "Median RV (%)": round(float(rv.median()), 2),
+                    "75th Pct (%)": round(float(rv.quantile(0.75)), 2),
+                    "Max RV (%)": round(float(rv.max()), 2),
+                    "Live IV Percentile": f"{pct_rank:.1f}%"
+                })
+            cone_df = pd.DataFrame(cone_rows)
+
+            fig_cone, cax = plt.subplots(figsize=(8.5, 5.4))
+            plt.style.use("dark_background")
+            fig_cone.patch.set_facecolor("#0e1117")
+            cax.set_facecolor("#0e1117")
+
+            cax.fill_between(cone_df["Tenor (Days)"], cone_df["Min RV (%)"], cone_df["Max RV (%)"],
+                             color="#546E7A", alpha=0.22, label="Min–Max 5Y Range")
+            cax.fill_between(cone_df["Tenor (Days)"], cone_df["25th Pct (%)"], cone_df["75th Pct (%)"],
+                             color="#
