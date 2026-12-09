@@ -127,12 +127,10 @@ def load_option_chain_csv(uploaded_file) -> tuple[pd.DataFrame, str]:
     uploaded_file.seek(0)
     raw_df = pd.read_csv(uploaded_file)
 
-    # Case 1: Already cleaned CSV containing STRIKE, CALL_OI, PUT_OI
     if "STRIKE" in raw_df.columns and "CALL_OI" in raw_df.columns and "PUT_OI" in raw_df.columns:
         df = raw_df.replace([np.inf, -np.inf], np.nan).fillna(0)
         return df, "Cleaned Option Chain CSV"
 
-    # Case 2: Raw NSE Option Chain CSV export (2 header rows + 23 columns)
     uploaded_file.seek(0)
     nse_df = pd.read_csv(uploaded_file, skiprows=2, header=None)
     if nse_df.shape[1] >= 22:
@@ -220,7 +218,6 @@ if uploaded_file is not None:
 else:
     chain, data_source_label = generate_demo_chain(spot, T, r_rate)
 
-# Ensure optional OI change columns exist
 if "CALL_CHG_OI" not in chain.columns:
     chain["CALL_CHG_OI"] = 0
 if "PUT_CHG_OI" not in chain.columns:
@@ -713,4 +710,62 @@ with tab5:
             cax.fill_between(cone_df["Tenor (Days)"], cone_df["Min RV (%)"], cone_df["Max RV (%)"],
                              color="#546E7A", alpha=0.22, label="Min–Max 5Y Range")
             cax.fill_between(cone_df["Tenor (Days)"], cone_df["25th Pct (%)"], cone_df["75th Pct (%)"],
-                             color="#
+                             color="#40C4FF", alpha=0.35, label="25th–75th Percentile (IQR)")
+            cax.plot(cone_df["Tenor (Days)"], cone_df["Median RV (%)"], marker="o", linewidth=2.4,
+                     color="#00E676", label="5Y Median Realized Vol")
+            cax.axhline(atm_iv, color="#FF5252", linestyle="--", linewidth=2.2, label=f"Live ATM IV ({atm_iv:.2f}%)")
+
+            cax.set_title("NIFTY 50 5-Year Realized Volatility Cone", fontweight="bold", color="white")
+            cax.set_xlabel("Lookback Tenor (Trading Days)", color="lightgray")
+            cax.set_ylabel("Annualized Volatility (%)", color="lightgray")
+            cax.set_xticks(periods)
+            cax.grid(True, linestyle="--", alpha=0.2)
+            cax.legend(framealpha=0.3, loc="upper right")
+            plt.tight_layout()
+            st.pyplot(fig_cone)
+
+            st.dataframe(cone_df, use_container_width=True, hide_index=True)
+        else:
+            st.warning("Historical ^NSEI data temporarily unavailable from Yahoo Finance.")
+
+    with col_v2:
+        st.markdown("#### Strike-Level OI Change Heatmap")
+        hm_df = window[["STRIKE", "CALL_CHG_OI", "PUT_CHG_OI"]].copy()
+        hm_df["STRIKE"] = hm_df["STRIKE"].astype(int)
+        hm_df = hm_df.set_index("STRIKE").sort_index(ascending=False)
+
+        fig_hm, hax = plt.subplots(figsize=(7.5, 6.2))
+        plt.style.use("dark_background")
+        fig_hm.patch.set_facecolor("#0e1117")
+        hax.set_facecolor("#0e1117")
+
+        sns.heatmap(
+            hm_df,
+            cmap="RdYlGn",
+            center=0,
+            annot=True,
+            fmt=",.0f",
+            cbar_kws={"label": "Change in Open Interest"},
+            ax=hax
+        )
+        hax.set_title("Intraday Call / Put OI Change by Strike", fontweight="bold", color="white")
+        hax.set_ylabel("Strike Price", color="lightgray")
+        plt.tight_layout()
+        st.pyplot(fig_hm)
+
+        sr_col1, sr_col2 = st.columns(2)
+        with sr_col1:
+            st.markdown("**Top 5 Call OI Resistance**")
+            top_calls_df = chain.nlargest(5, "CALL_OI")[["STRIKE", "CALL_OI"]].copy()
+            top_calls_df["STRIKE"] = top_calls_df["STRIKE"].astype(int)
+            st.dataframe(top_calls_df, use_container_width=True, hide_index=True)
+        with sr_col2:
+            st.markdown("**Top 5 Put OI Support**")
+            top_puts_df = chain.nlargest(5, "PUT_OI")[["STRIKE", "PUT_OI"]].copy()
+            top_puts_df["STRIKE"] = top_puts_df["STRIKE"].astype(int)
+            st.dataframe(top_puts_df, use_container_width=True, hide_index=True)
+
+if auto_refresh:
+    import time
+    time.sleep(30)
+    st.rerun()
