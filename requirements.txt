@@ -1,7 +1,8 @@
 streamlit
 pandas
 numpy
-scipy
 yfinance
 matplotlib
 seaborn
+scipy
+requests
