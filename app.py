@@ -25,6 +25,7 @@ st.set_page_config(
 # CONSTANTS, TIMEZONE & NSE HOLIDAY SCHEDULE
 # ----------------------------------------------------------------------
 IST = ZoneInfo("Asia/Kolkata")
+CRORE = 1e7
 RISK_FREE_RATE = 0.065
 NIFTY_LOT_SIZE = 65
 INVESTRIGHT_BASE_URL = "https://developer.hdfcsec.com/oapi/v1"
@@ -38,61 +39,60 @@ NSE_HOLIDAYS = {
 
 def get_nifty_expiry(current_dt: datetime):
     today_date = current_dt.date()
-    days_to_tuesday = 1 - today_date.weekday()
-    this_tuesday = today_date + timedelta(days=days_to_tuesday)
+    days_to_tuesday = (1 - today_date.weekday()) % 7
+    candidate_expiry = today_date + timedelta(days=days_to_tuesday)
 
-    if this_tuesday.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
-        candidate_expiry = this_tuesday - timedelta(days=1)
-    else:
-        candidate_expiry = this_tuesday
+    if candidate_expiry.strftime("%Y-%m-%d") in NSE_HOLIDAYS:
+        candidate_expiry -= timedelta(days=1)
 
     cutoff_dt = datetime(candidate_expiry.year, candidate_expiry.month, candidate_expiry.day, 15, 30, 0, tzinfo=IST)
     if current_dt > cutoff_dt:
-        next_tuesday = this_tuesday + timedelta(days=7)
+        next_tuesday = candidate_expiry + timedelta(days=7)
+        while next_tuesday.weekday() != 1:
+            next_tuesday += timedelta(days=1)
         candidate_expiry = next_tuesday - timedelta(days=1) if next_tuesday.strftime("%Y-%m-%d") in NSE_HOLIDAYS else next_tuesday
 
     return candidate_expiry
 
 # ----------------------------------------------------------------------
-# CLOSED-FORM BSM ENGINE & LIVE IV SOLVER
+# CLOSED-FORM BSM ENGINE, LIVE IV SOLVER & SCENARIO REPRICING
 # ----------------------------------------------------------------------
 def bsm_full_metrics(S, K, T, sigma, option_type="CE", r=RISK_FREE_RATE):
     opt = option_type.upper()
-    if sigma <= 0.001 or T <= 1e-7:
+    if S <= 0 or K <= 0 or sigma <= 0.001 or T <= 1e-7:
         intrinsic = max(S - K, 0.0) if opt == "CE" else max(K - S, 0.0)
         delta = (1.0 if S > K else 0.0) if opt == "CE" else (-1.0 if S < K else 0.0)
         return intrinsic, delta, 0.0, 0.0, 0.0, 0.0, 0.0
 
     tau = max(T, 1e-7)
     vol = max(sigma, 0.01)
+    sqrt_t = np.sqrt(tau)
 
-    d1 = (np.log(S / K) + (r + 0.5 * vol**2) * tau) / (vol * np.sqrt(tau))
-    d2 = d1 - vol * np.sqrt(tau)
+    d1 = (np.log(S / K) + (r + 0.5 * vol**2) * tau) / (vol * sqrt_t)
+    d2 = d1 - vol * sqrt_t
     pdf_d1 = norm.pdf(d1)
 
-    gamma = pdf_d1 / (S * vol * np.sqrt(tau))
-    vega = S * pdf_d1 * np.sqrt(tau) / 100.0
-    common_theta = -(S * pdf_d1 * vol) / (2.0 * np.sqrt(tau))
+    gamma = pdf_d1 / (S * vol * sqrt_t)
+    vega = S * pdf_d1 * sqrt_t / 100.0
+    common_theta = -(S * pdf_d1 * vol) / (2.0 * sqrt_t)
 
     vanna_1pct = -(pdf_d1 * d2 / vol) * 0.01
-    common_charm = -pdf_d1 * ((r / (vol * np.sqrt(tau))) - (d2 / (2.0 * tau)))
+    dd1_dT = (r + 0.5 * vol**2) / (2.0 * vol * sqrt_t) - np.log(S / K) / (2.0 * vol * tau**1.5)
+    daily_charm = (-pdf_d1 * dd1_dT) / 365.0
 
     if opt == "CE":
         price = S * norm.cdf(d1) - K * np.exp(-r * tau) * norm.cdf(d2)
         delta = norm.cdf(d1)
         annual_theta = common_theta - r * K * np.exp(-r * tau) * norm.cdf(d2)
-        daily_charm = common_charm / 365.0
     else:
         price = K * np.exp(-r * tau) * norm.cdf(-d2) - S * norm.cdf(-d1)
         delta = norm.cdf(d1) - 1.0
         annual_theta = common_theta + r * K * np.exp(-r * tau) * norm.cdf(-d2)
-        daily_charm = (common_charm + r * norm.cdf(-d1)) / 365.0
 
     daily_theta = abs(annual_theta) / 365.0
     return price, delta, gamma, vega, daily_theta, vanna_1pct, daily_charm
 
 def solve_bsm_iv(market_price, S, K, T, option_type="CE", r=RISK_FREE_RATE):
-    """Inverts Black-Scholes-Merton via Brent's method to solve live IV (%) from option LTP."""
     if market_price <= 0.05 or T <= 1e-6:
         return 0.0
     intrinsic = max(S - K, 0.0) if option_type == "CE" else max(K - S, 0.0)
@@ -111,20 +111,63 @@ def solve_bsm_iv(market_price, S, K, T, option_type="CE", r=RISK_FREE_RATE):
 def bsm_vectorized_surface(S, K, T_grid, sigma_grid, option_type="CE", r=RISK_FREE_RATE):
     T_safe = np.maximum(T_grid, 1e-7)
     vol_safe = np.maximum(sigma_grid, 1e-4)
-
     d1 = (np.log(S / K) + (r + 0.5 * vol_safe**2) * T_safe) / (vol_safe * np.sqrt(T_safe))
     d2 = d1 - vol_safe * np.sqrt(T_safe)
-
     if option_type.upper() == "CE":
         return S * norm.cdf(d1) - K * np.exp(-r * T_safe) * norm.cdf(d2)
     return K * np.exp(-r * T_safe) * norm.cdf(-d2) - S * norm.cdf(-d1)
+
+def compute_hedge_shift(df, S, T, r, lot, atm_iv_fallback, vol_change_points=0.0, days_elapsed=0.0, spot_change=0.0):
+    """Nonlinear BSM repricing for dealer hedge adjustment (₹ Cr notional)."""
+    future_T = max(T - days_elapsed / 365.25, 1e-8)
+    new_S = S + spot_change
+    if new_S <= 0:
+        return 0.0
+    total = 0.0
+    for _, row in df.iterrows():
+        K = float(row["STRIKE"])
+        for typ, sign in [("CALL", 1.0), ("PUT", -1.0)]:
+            raw_iv = float(row[f"{typ}_IV"])
+            v = max(raw_iv if raw_iv > 0 else atm_iv_fallback, 1.0) / 100.0
+            new_v = max(v + vol_change_points / 100.0, 0.0001)
+            opt_code = "CE" if typ == "CALL" else "PE"
+            old_delta = bsm_full_metrics(S, K, T, v, opt_code, r)[1]
+            new_delta = bsm_full_metrics(new_S, K, future_T, new_v, opt_code, r)[1]
+            total -= sign * float(row[f"{typ}_OI"]) * lot * (new_delta - old_delta)
+    return total * new_S / CRORE
+
+def net_gex_at_spot(df, S, T, r, lot, atm_iv_fallback):
+    total_gex = 0.0
+    for _, row in df.iterrows():
+        K = float(row["STRIKE"])
+        c_iv = max(float(row["CALL_IV"]) if float(row["CALL_IV"]) > 0 else atm_iv_fallback, 1.0) / 100.0
+        p_iv = max(float(row["PUT_IV"]) if float(row["PUT_IV"]) > 0 else atm_iv_fallback, 1.0) / 100.0
+        c_gam = bsm_full_metrics(S, K, T, c_iv, "CE", r)[2]
+        p_gam = bsm_full_metrics(S, K, T, p_iv, "PE", r)[2]
+        total_gex += (float(row["CALL_OI"]) * c_gam - float(row["PUT_OI"]) * p_gam) * (S**2) * 0.01 * lot / CRORE
+    return total_gex
+
+def find_aggregate_gamma_flip(df, S, T, r, lot, atm_iv_fallback):
+    """Finds nearest aggregate Net GEX zero crossing within ±15% of spot via Brent's method."""
+    spots = np.linspace(max(1.0, S * 0.85), S * 1.15, 61)
+    vals = np.array([net_gex_at_spot(df, s, T, r, lot, atm_iv_fallback) for s in spots])
+    roots = []
+    for i in range(len(spots) - 1):
+        if vals[i] == 0:
+            roots.append(float(spots[i]))
+        elif vals[i] * vals[i + 1] < 0:
+            try:
+                root = brentq(lambda x: net_gex_at_spot(df, x, T, r, lot, atm_iv_fallback), spots[i], spots[i + 1])
+                roots.append(float(root))
+            except Exception:
+                pass
+    return min(roots, key=lambda x: abs(x - S)) if roots else None
 
 # ----------------------------------------------------------------------
 # HDFC INVESTRIGHT SECURITY MASTER & LIVE QUOTE ENGINE
 # ----------------------------------------------------------------------
 @st.cache_data(ttl=43200)
 def load_nifty_security_master(file_path_or_buf="ir-security-master.csv") -> pd.DataFrame:
-    """Loads and filters NIFTY OPTIDX contracts from InvestRight ir-security-master.csv."""
     df = pd.read_csv(file_path_or_buf, low_memory=False)
     nifty_opt = df[
         (df["exchange"] == "NSE") &
@@ -134,11 +177,9 @@ def load_nifty_security_master(file_path_or_buf="ir-security-master.csv") -> pd.
 
     nifty_opt["security_id"] = nifty_opt["security_id"].astype(str).str.strip()
     nifty_opt["strike_price"] = pd.to_numeric(nifty_opt["strike_price"], errors="coerce")
-    nifty_opt = nifty_opt.dropna(subset=["strike_price", "expiry_date"])
-    return nifty_opt
+    return nifty_opt.dropna(subset=["strike_price", "expiry_date"])
 
 def fetch_hdfc_batch_ltp(api_key: str, access_token: str, tokens: list[str]) -> dict[str, dict]:
-    """Queries HDFC InvestRight PUT /oapi/v1/fetch-ltp for a batch of NSE security_ids."""
     url = f"{INVESTRIGHT_BASE_URL}/fetch-ltp?api_key={api_key}"
     headers = {
         "Authorization": access_token.strip(),
@@ -148,23 +189,11 @@ def fetch_hdfc_batch_ltp(api_key: str, access_token: str, tokens: list[str]) -> 
     payload = {"data": [{"exchange": "NSE", "token": str(t)} for t in tokens]}
     resp = requests.put(url, headers=headers, json=payload, timeout=6)
     resp.raise_for_status()
-    body = resp.json()
-    items = body.get("data", [])
-    return {str(item.get("token")): item for item in items}
+    return {str(item.get("token")): item for item in resp.json().get("data", [])}
 
-def build_hdfc_live_chain(
-    api_key: str,
-    access_token: str,
-    sec_master: pd.DataFrame,
-    expiry_date,
-    T: float,
-    r: float = RISK_FREE_RATE,
-    oi_reference_df: pd.DataFrame | None = None
-):
-    """Fetches live NIFTY 50 Spot (token 26000) + ATM option LTPs and solves live BSM IVs."""
+def build_hdfc_live_chain(api_key, access_token, sec_master, expiry_date, T, r=RISK_FREE_RATE, oi_reference_df=None):
     spot_map = fetch_hdfc_batch_ltp(api_key, access_token, ["26000"])
-    spot_item = spot_map.get("26000", {})
-    live_spot = float(spot_item.get("ltp", 0.0))
+    live_spot = float(spot_map.get("26000", {}).get("ltp", 0.0))
     if live_spot <= 0:
         raise ValueError("Could not read NIFTY 50 Spot (token 26000) from HDFC fetch-ltp. Verify Access Token.")
 
@@ -203,11 +232,8 @@ def build_hdfc_live_chain(
         c_tok = ce_rows.iloc[0]["security_id"] if not ce_rows.empty else ""
         p_tok = pe_rows.iloc[0]["security_id"] if not pe_rows.empty else ""
 
-        c_q = quotes_map.get(c_tok, {})
-        p_q = quotes_map.get(p_tok, {})
-
-        c_ltp = float(c_q.get("ltp", 0.0)) or (float(ce_rows.iloc[0]["close_price"]) if not ce_rows.empty else 0.0)
-        p_ltp = float(p_q.get("ltp", 0.0)) or (float(pe_rows.iloc[0]["close_price"]) if not pe_rows.empty else 0.0)
+        c_ltp = float(quotes_map.get(c_tok, {}).get("ltp", 0.0)) or (float(ce_rows.iloc[0]["close_price"]) if not ce_rows.empty else 0.0)
+        p_ltp = float(quotes_map.get(p_tok, {}).get("ltp", 0.0)) or (float(pe_rows.iloc[0]["close_price"]) if not pe_rows.empty else 0.0)
 
         c_iv = solve_bsm_iv(c_ltp, live_spot, strike, T, "CE", r)
         p_iv = solve_bsm_iv(p_ltp, live_spot, strike, T, "PE", r)
@@ -238,7 +264,7 @@ def build_hdfc_live_chain(
     return pd.DataFrame(rows), live_spot, f"HDFC InvestRight Live ({exp_str})"
 
 # ----------------------------------------------------------------------
-# FALLBACK SPOT, HISTORICAL DATA & RAW NSE CSV AUTO-PARSER
+# FALLBACK SPOT, HISTORICAL DATA & RAW/CLEAN NSE CSV AUTO-PARSER
 # ----------------------------------------------------------------------
 @st.cache_data(ttl=30)
 def fetch_yahoo_spot():
@@ -248,7 +274,7 @@ def fetch_yahoo_spot():
             return float(spot_df["Close"].squeeze().dropna().iloc[-1])
     except Exception:
         pass
-    return 25614.85
+    return 25459.95
 
 @st.cache_data(ttl=3600)
 def fetch_historical_nifty():
@@ -264,9 +290,13 @@ def fetch_historical_nifty():
 def load_option_chain_csv(uploaded_file) -> tuple[pd.DataFrame, str]:
     uploaded_file.seek(0)
     raw_df = pd.read_csv(uploaded_file)
+    raw_df.columns = [str(c).strip().upper() for c in raw_df.columns]
 
     if "STRIKE" in raw_df.columns and "CALL_OI" in raw_df.columns and "PUT_OI" in raw_df.columns:
-        df = raw_df.replace([np.inf, -np.inf], np.nan).fillna(0)
+        df = raw_df.copy()
+        for col in df.columns:
+            df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False), errors="coerce")
+        df = df.dropna(subset=["STRIKE"]).replace([np.inf, -np.inf], np.nan).fillna(0).sort_values("STRIKE").drop_duplicates("STRIKE").reset_index(drop=True)
         return df, "Cleaned Option Chain CSV"
 
     uploaded_file.seek(0)
@@ -283,28 +313,24 @@ def load_option_chain_csv(uploaded_file) -> tuple[pd.DataFrame, str]:
         nse_df.columns = col_names[:nse_df.shape[1]]
 
         for col in nse_df.columns:
-            nse_df[col] = (
-                nse_df[col]
-                .astype(str)
-                .str.replace(",", "", regex=False)
-                .str.replace("%", "", regex=False)
-                .str.strip()
+            nse_df[col] = pd.to_numeric(
+                nse_df[col].astype(str).str.replace(",", "", regex=False).str.replace("%", "", regex=False).str.strip(),
+                errors="coerce"
             )
-            nse_df[col] = pd.to_numeric(nse_df[col], errors="coerce")
 
         nse_df = nse_df.dropna(subset=["STRIKE"]).drop(columns=["CALL_EXTRA", "PUT_EXTRA"], errors="ignore")
-        nse_df = nse_df.replace([np.inf, -np.inf], np.nan).fillna(0).reset_index(drop=True)
+        nse_df = nse_df.replace([np.inf, -np.inf], np.nan).fillna(0).sort_values("STRIKE").drop_duplicates("STRIKE").reset_index(drop=True)
         return nse_df, "Raw NSE Option Chain CSV (Auto-Parsed)"
 
-    raise ValueError("Unrecognized CSV format. Please upload a raw NSE option chain CSV or cleaned chain CSV.")
+    raise ValueError("Unrecognized CSV format. Please upload a raw 23-column NSE CSV or cleaned option chain CSV.")
 
 def generate_demo_chain(spot, T, r=RISK_FREE_RATE):
     atm = round(spot / 50) * 50
     strikes = np.arange(atm - 1000, atm + 1050, 50)
-    np.random.seed(42)
+    rng = np.random.default_rng(42)
 
-    call_oi = np.where(strikes >= atm, np.random.randint(40000, 180000, len(strikes)), np.random.randint(5000, 35000, len(strikes)))
-    put_oi = np.where(strikes <= atm, np.random.randint(40000, 190000, len(strikes)), np.random.randint(5000, 35000, len(strikes)))
+    call_oi = np.where(strikes >= atm, rng.integers(40000, 180000, len(strikes)), rng.integers(5000, 35000, len(strikes)))
+    put_oi = np.where(strikes <= atm, rng.integers(40000, 190000, len(strikes)), rng.integers(5000, 35000, len(strikes)))
 
     moneyness = (strikes - spot) / spot
     call_iv = np.clip(14.5 - 25 * moneyness + 80 * (moneyness**2), 9.0, 45.0)
@@ -317,16 +343,16 @@ def generate_demo_chain(spot, T, r=RISK_FREE_RATE):
         "STRIKE": strikes,
         "CALL_OI": call_oi,
         "PUT_OI": put_oi,
-        "CALL_CHG_OI": np.random.randint(-15000, 35000, len(strikes)),
-        "PUT_CHG_OI": np.random.randint(-15000, 35000, len(strikes)),
+        "CALL_CHG_OI": rng.integers(-15000, 35000, len(strikes)),
+        "PUT_CHG_OI": rng.integers(-15000, 35000, len(strikes)),
         "CALL_IV": np.round(call_iv, 2),
         "PUT_IV": np.round(put_iv, 2),
         "CALL_LTP": np.round(call_ltp, 2),
         "PUT_LTP": np.round(put_ltp, 2)
-    }), "BSM-Calibrated Demo Chain"
+    }), "SYNTHETIC DEMONSTRATION CHAIN"
 
 # ----------------------------------------------------------------------
-# SIDEBAR CONTROLS (PRIVATE ADMIN GATE FOR LIVE BROKER FEED)
+# SIDEBAR CONTROLS (WITH PRIVATE ?admin=1 GATE)
 # ----------------------------------------------------------------------
 st.sidebar.header("Engine Controls")
 
@@ -351,7 +377,10 @@ if is_admin_query:
             live_1s_stream = st.toggle("1-Second Live Tick Stream", value=False, disabled=not use_hdfc_live)
 
 uploaded_file = st.sidebar.file_uploader("Upload Raw or Cleaned NSE CSV", type=["csv"])
-strike_window = st.sidebar.slider("Strike Window (± Points from Spot)", 500, 2000, 1000, step=100)
+use_manual_spot = st.sidebar.checkbox("Override Spot Manually (EOD Analysis)", value=False)
+manual_spot_val = st.sidebar.number_input("Manual Spot Price (₹)", min_value=1.0, value=25459.95, step=10.0, disabled=not use_manual_spot)
+strike_window = st.sidebar.slider("Strike Window (± Points from Spot)", 500, 3000, 1000, step=100)
+lot_size = st.sidebar.number_input("Contract Multiplier (Lot Size)", min_value=1, value=NIFTY_LOT_SIZE, step=1)
 r_rate = st.sidebar.number_input("Risk-Free Rate (%)", value=6.5, step=0.1) / 100.0
 
 # ----------------------------------------------------------------------
@@ -361,8 +390,6 @@ now = datetime.now(IST)
 expiry_date = get_nifty_expiry(now)
 days_to_expiry = max((expiry_date - now.date()).days, 0)
 expiry_dt = datetime(expiry_date.year, expiry_date.month, expiry_date.day, 15, 30, 0, tzinfo=IST)
-seconds_to_expiry = max((expiry_dt - now).total_seconds(), 3600.0)
-T = seconds_to_expiry / (365.25 * 86400.0)
 
 uploaded_chain_df = None
 uploaded_label = ""
@@ -386,13 +413,14 @@ if use_hdfc_live:
         st.sidebar.error(f"Security Master Error: {e}")
 
 # ----------------------------------------------------------------------
-# MAIN ENGINE RENDERER (SUPPORTS 1-SECOND LIVE STREAMING FRAGMENT)
+# MAIN ENGINE RENDERER
 # ----------------------------------------------------------------------
 def render_dashboard():
     cur_now = datetime.now(IST)
     cur_sec = max((expiry_dt - cur_now).total_seconds(), 3600.0)
     cur_T = cur_sec / (365.25 * 86400.0)
 
+    is_demo = False
     if use_hdfc_live and hdfc_api_key and hdfc_access_token and not sec_master_df.empty:
         try:
             chain, spot, data_source_label = build_hdfc_live_chain(
@@ -402,20 +430,24 @@ def render_dashboard():
                 data_source_label += " + Uploaded NSE OI"
         except Exception as e:
             st.sidebar.warning(f"HDFC Live Fallback: {e}")
-            spot = fetch_yahoo_spot()
+            spot = manual_spot_val if use_manual_spot else fetch_yahoo_spot()
             chain, data_source_label = generate_demo_chain(spot, cur_T, r_rate)
+            is_demo = True
     elif uploaded_chain_df is not None:
-        spot = fetch_yahoo_spot()
+        spot = manual_spot_val if use_manual_spot else fetch_yahoo_spot()
         chain = uploaded_chain_df.copy()
         data_source_label = uploaded_label
     else:
-        spot = fetch_yahoo_spot()
+        spot = manual_spot_val if use_manual_spot else fetch_yahoo_spot()
         chain, data_source_label = generate_demo_chain(spot, cur_T, r_rate)
+        is_demo = True
 
-    if "CALL_CHG_OI" not in chain.columns:
-        chain["CALL_CHG_OI"] = 0
-    if "PUT_CHG_OI" not in chain.columns:
-        chain["PUT_CHG_OI"] = 0
+    if use_manual_spot:
+        spot = manual_spot_val
+
+    for opt_col in ["CALL_CHG_OI", "PUT_CHG_OI", "CALL_LTP", "PUT_LTP"]:
+        if opt_col not in chain.columns:
+            chain[opt_col] = 0.0
 
     chain["DISTANCE"] = (chain["STRIKE"] - spot).abs()
     atm = chain.loc[chain["DISTANCE"].idxmin()]
@@ -425,12 +457,13 @@ def render_dashboard():
     atm_iv = (float(atm["CALL_IV"]) + float(atm["PUT_IV"])) / 2.0
     atm_iv = 14.5 if atm_iv <= 0 else atm_iv
 
+    # Compute 1st & 2nd Order Greeks
     call_deltas, put_deltas, gammas, vegas, call_thetas = [], [], [], [], []
     call_vannas, put_vannas, call_charms, put_charms = [], [], [], []
 
     for _, row in chain.iterrows():
-        c_iv = max(row["CALL_IV"] if row["CALL_IV"] > 0 else atm_iv, 1.0) / 100.0
-        p_iv = max(row["PUT_IV"] if row["PUT_IV"] > 0 else atm_iv, 1.0) / 100.0
+        c_iv = max(float(row["CALL_IV"]) if float(row["CALL_IV"]) > 0 else atm_iv, 1.0) / 100.0
+        p_iv = max(float(row["PUT_IV"]) if float(row["PUT_IV"]) > 0 else atm_iv, 1.0) / 100.0
 
         _, c_del, gam, veg, c_th, c_van, c_chm = bsm_full_metrics(spot, row["STRIKE"], cur_T, c_iv, "CE", r_rate)
         _, p_del, _, _, _, p_van, p_chm = bsm_full_metrics(spot, row["STRIKE"], cur_T, p_iv, "PE", r_rate)
@@ -455,30 +488,27 @@ def render_dashboard():
     chain["CALL_CHARM"] = call_charms
     chain["PUT_CHARM"] = put_charms
 
-    chain["CALL_GEX_CR"] = chain["CALL_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * NIFTY_LOT_SIZE / 1e7
-    chain["PUT_GEX_CR"] = -chain["PUT_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * NIFTY_LOT_SIZE / 1e7
+    chain["CALL_GEX_CR"] = chain["CALL_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * lot_size / CRORE
+    chain["PUT_GEX_CR"] = -chain["PUT_OI"] * chain["GAMMA"] * (spot**2) * 0.01 * lot_size / CRORE
     chain["NET_GEX_CR"] = chain["CALL_GEX_CR"] + chain["PUT_GEX_CR"]
-    chain["DEX_CR"] = (chain["CALL_OI"] * chain["CALL_DELTA"] + chain["PUT_OI"] * chain["PUT_DELTA"]) * spot * NIFTY_LOT_SIZE / 1e7
+    chain["DEX_CR"] = (chain["CALL_OI"] * chain["CALL_DELTA"] + chain["PUT_OI"] * chain["PUT_DELTA"]) * spot * lot_size / CRORE
 
-    chain["CALL_VEX_CR"] = -chain["CALL_OI"] * chain["CALL_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
-    chain["PUT_VEX_CR"] = chain["PUT_OI"] * chain["PUT_VANNA"] * spot * NIFTY_LOT_SIZE / 1e7
+    chain["CALL_VEX_CR"] = -chain["CALL_OI"] * chain["CALL_VANNA"] * spot * lot_size / CRORE
+    chain["PUT_VEX_CR"] = chain["PUT_OI"] * chain["PUT_VANNA"] * spot * lot_size / CRORE
     chain["NET_VEX_CR"] = chain["CALL_VEX_CR"] + chain["PUT_VEX_CR"]
 
-    chain["CALL_CEX_CR"] = chain["CALL_OI"] * chain["CALL_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
-    chain["PUT_CEX_CR"] = -chain["PUT_OI"] * chain["PUT_CHARM"] * spot * NIFTY_LOT_SIZE / 1e7
+    chain["CALL_CEX_CR"] = chain["CALL_OI"] * chain["CALL_CHARM"] * spot * lot_size / CRORE
+    chain["PUT_CEX_CR"] = -chain["PUT_OI"] * chain["PUT_CHARM"] * spot * lot_size / CRORE
     chain["NET_CEX_CR"] = chain["CALL_CEX_CR"] + chain["PUT_CEX_CR"]
 
     gex_total = round(chain["NET_GEX_CR"].sum(), 2)
     dex_total = round(chain["DEX_CR"].sum(), 2)
-    vex_total = round(chain["NET_VEX_CR"].sum(), 2)
-    cex_total = round(chain["NET_CEX_CR"].sum(), 2)
+    vex_total = round(compute_hedge_shift(chain, spot, cur_T, r_rate, lot_size, atm_iv, vol_change_points=-1.0), 2)
+    cex_total = round(compute_hedge_shift(chain, spot, cur_T, r_rate, lot_size, atm_iv, days_elapsed=min(1.0, cur_T * 365.25 * 0.99)), 2)
 
-    call_wall = chain.loc[chain["CALL_GEX_CR"].idxmax(), "STRIKE"]
-    put_wall = chain.loc[chain["PUT_GEX_CR"].abs().idxmax(), "STRIKE"]
-
-    sorted_chain = chain.sort_values("STRIKE").reset_index(drop=True)
-    sign_changes = np.where(np.diff(np.sign(sorted_chain["NET_GEX_CR"])))[0]
-    gamma_flip = sorted_chain.loc[sign_changes[0], "STRIKE"] if len(sign_changes) > 0 else np.nan
+    call_wall = float(chain.loc[chain["CALL_GEX_CR"].abs().idxmax(), "STRIKE"])
+    put_wall = float(chain.loc[chain["PUT_GEX_CR"].abs().idxmax(), "STRIKE"])
+    gamma_flip = find_aggregate_gamma_flip(chain, spot, cur_T, r_rate, lot_size, atm_iv)
 
     # HEADER & TOP KPIS
     st.title("NIFTY 50 Trading Engine")
@@ -486,23 +516,25 @@ def render_dashboard():
         f"Active Expiry: **{expiry_date.strftime('%d %b %Y')}** ({days_to_expiry} DTE) | "
         f"Feed: **{data_source_label}** | Last Updated: **{cur_now.strftime('%H:%M:%S IST')}**"
     )
+    st.warning("Research prototype: Open interest does not identify actual dealer inventories. All figures are modelled estimates under an assumed long-call / short-put dealer book — not trade recommendations.")
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("NIFTY Spot", f"₹{spot:,.2f}", f"ATM: {atm_strike:.0f} (IV {atm_iv:.1f}%)")
     c2.metric("Net Dealer GEX", f"₹{gex_total:,.2f} Cr", "Long Gamma" if gex_total > 0 else "Short Gamma")
     c3.metric("Dealer Delta (DEX)", f"₹{dex_total:,.2f} Cr", f"PCR: {pcr:.2f}")
-    c4.metric("Vanna Flow (-1% IV)", f"₹{vex_total:+,.2f} Cr", "IV-Crush Tailwind" if vex_total > 0 else "IV-Crush Headwind")
-    c5.metric("Charm Drift (1D)", f"₹{cex_total:+,.2f} Cr", "Time-Drift Buy" if cex_total > 0 else "Time-Drift Sell")
-    c6.metric("Call / Put Walls", f"{call_wall:.0f} / {put_wall:.0f}", f"Flip: {gamma_flip:.0f}" if pd.notna(gamma_flip) else "Flip: N/A")
+    c4.metric("IV -1 pp Hedge Shift", f"₹{vex_total:+,.2f} Cr", "Notional Reprice")
+    c5.metric("1D Time Hedge Shift", f"₹{cex_total:+,.2f} Cr", "Notional Reprice")
+    c6.metric("Call / Put Walls", f"{call_wall:.0f} / {put_wall:.0f}", f"Flip: {gamma_flip:,.0f}" if gamma_flip is not None else "Flip: N/A")
 
     st.divider()
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "Dealer Gamma Exposure (GEX)",
         "Theta Erosion & Expiry Simulator",
         "Theta vs. IV-Crush Crossover",
         "Vanna & Charm Dealer Flows",
-        "Volatility Cone & OI Heatmap"
+        "Volatility Cone & OI Heatmap",
+        "Scenario & Market Commentary"
     ])
 
     strike_list = sorted(chain["STRIKE"].unique().tolist())
@@ -518,12 +550,12 @@ def render_dashboard():
         ax2.set_facecolor("#0e1117")
 
         width = 22
-        ax1.bar(window["STRIKE"] - width/2, window["CALL_GEX_CR"], width=width, color="#00E676", alpha=0.85, label="Call Gamma (Dealer Long)")
-        ax1.bar(window["STRIKE"] + width/2, window["PUT_GEX_CR"], width=width, color="#FF5252", alpha=0.85, label="Put Gamma (Dealer Short)")
-        ax1.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:.1f}")
+        ax1.bar(window["STRIKE"] - width/2, window["CALL_GEX_CR"], width=width, color="#00E676", alpha=0.85, label="Call Gamma (Assumed Long)")
+        ax1.bar(window["STRIKE"] + width/2, window["PUT_GEX_CR"], width=width, color="#FF5252", alpha=0.85, label="Put Gamma (Assumed Short)")
+        ax1.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:,.1f}")
         ax1.axvline(call_wall, color="#1DE9B6", linestyle=":", linewidth=1.8, label=f"Call Wall: {call_wall:.0f}")
         ax1.axvline(put_wall, color="#FF4081", linestyle=":", linewidth=1.8, label=f"Put Wall: {put_wall:.0f}")
-        ax1.set_title("Dealer Gamma Exposure by Strike (₹ Crores per 1% Move)", fontsize=12, fontweight="bold", color="white")
+        ax1.set_title("Modelled Dealer Gamma Exposure by Strike (₹ Crores per 1% Move)", fontsize=12, fontweight="bold", color="white")
         ax1.set_ylabel("GEX (₹ Cr)", color="lightgray")
         ax1.grid(True, linestyle="--", alpha=0.2)
         ax1.legend(loc="upper left", framealpha=0.3)
@@ -533,8 +565,8 @@ def render_dashboard():
         ax2.fill_between(window["STRIKE"], window["NET_GEX_CR"], 0, where=(window["NET_GEX_CR"] < 0), color="#FF5252", alpha=0.2, interpolate=True)
         ax2.axhline(0, color="gray", linestyle="-", linewidth=1.0)
         ax2.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.5)
-        if pd.notna(gamma_flip):
-            ax2.axvline(gamma_flip, color="#FFAB40", linestyle="-.", linewidth=1.8, label=f"Gamma Flip: {gamma_flip:.0f}")
+        if gamma_flip is not None:
+            ax2.axvline(gamma_flip, color="#FFAB40", linestyle="-.", linewidth=1.8, label=f"Aggregate Flip: {gamma_flip:,.1f}")
 
         ax2.set_xlabel("Strike Price", fontsize=11, color="lightgray")
         ax2.set_ylabel("Net GEX (₹ Cr)", color="lightgray")
@@ -545,18 +577,17 @@ def render_dashboard():
         st.pyplot(fig)
         plt.close(fig)
 
-        st.subheader("Live Option Chain, Implied Volatility & Dealer Exposure")
+        st.subheader("Option Chain, Implied Volatility & Modelled Exposure")
         display_cols = ["STRIKE", "CALL_LTP", "PUT_LTP", "CALL_IV", "PUT_IV", "CALL_OI", "PUT_OI", "CALL_DELTA", "PUT_DELTA", "GAMMA", "NET_GEX_CR", "DEX_CR"]
-        st.dataframe(window[display_cols].style.format("{:.2f}", subset=["CALL_LTP", "PUT_LTP", "CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "NET_GEX_CR", "DEX_CR"]), use_container_width=True)
+        st.dataframe(window[display_cols].style.format("{:.2f}", subset=["CALL_LTP", "PUT_LTP", "CALL_IV", "PUT_IV", "CALL_DELTA", "PUT_DELTA", "NET_GEX_CR", "DEX_CR"]), use_container_width=True, hide_index=True)
 
         csv_data = chain.to_csv(index=False).encode("utf-8")
-        st.download_button("Download EOD Settled Chain (CSV)", data=csv_data, file_name=f"nifty_eod_chain_{cur_now.strftime('%Y-%m-%d')}.csv", mime="text/csv")
+        st.download_button("Download Modelled Exposures (CSV)", data=csv_data, file_name=f"nifty_exposures_{cur_now.strftime('%Y-%m-%d')}.csv", mime="text/csv")
 
     # TAB 2: THETA EROSION & EXPIRY SIMULATOR
     with tab2:
         st.subheader("Intraday Premium Erosion & Expiry Payoff Simulator")
         col_p1, col_p2, col_p3, col_p4, col_p5 = st.columns(5)
-
         with col_p1:
             selected_strike = st.selectbox("Select Strike (K)", strike_list, index=default_strike_idx, key="t2_strike")
         with col_p2:
@@ -594,39 +625,24 @@ def render_dashboard():
         ek5.metric("Expiry Breakeven", f"{breakeven_spot:,.2f}", f"{breakeven_spot - spot:+.1f} pts from spot")
 
         decay_fractions = np.round(np.arange(0.0, 1.0, 0.1), 1)
-        decay_rows = []
-        for frac in decay_fractions:
-            rem_T = sim_T * (1.0 - frac)
-            bs_val_t = bsm_full_metrics(spot, selected_strike, rem_T, sim_vol, opt_type, r_rate)[0]
-            linear_prem = max(sim_premium - (true_daily_theta * frac * sim_dte), intrinsic_now)
-            decay_rows.append({
-                "Time Elapsed (%)": f"{int(frac*100)}%",
-                "Remaining DTE": round(sim_dte * (1.0 - frac), 2),
-                "Linear Erosion Prem (₹)": round(linear_prem, 2),
-                "True BSM Prem (₹)": round(bs_val_t, 2),
-                "Extrinsic Lost (₹)": round(sim_premium - bs_val_t, 2)
-            })
-        decay_df = pd.DataFrame(decay_rows)
+        decay_df = pd.DataFrame([{
+            "Time Elapsed (%)": f"{int(frac*100)}%",
+            "Remaining DTE": round(sim_dte * (1.0 - frac), 2),
+            "Linear Erosion Prem (₹)": round(max(sim_premium - (true_daily_theta * frac * sim_dte), intrinsic_now), 2),
+            "True BSM Prem (₹)": round(bsm_full_metrics(spot, selected_strike, sim_T * (1.0 - frac), sim_vol, opt_type, r_rate)[0], 2),
+            "Extrinsic Lost (₹)": round(sim_premium - bsm_full_metrics(spot, selected_strike, sim_T * (1.0 - frac), sim_vol, opt_type, r_rate)[0], 2)
+        } for frac in decay_fractions])
 
         sim_spots = np.arange(round(spot / 20) * 20 - 200, round(spot / 20) * 20 + 220, 20)
-        sim_rows = []
-        for s_exp in sim_spots:
-            intrinsic_exp = max(s_exp - selected_strike, 0.0) if opt_type == "CE" else max(selected_strike - s_exp, 0.0)
-            u_move = s_exp - spot
-            delta_move = sim_delta * u_move
-            dg_move = (sim_delta * u_move) + (0.5 * sim_gamma * (u_move**2))
-            net_pnl = intrinsic_exp - sim_premium
-
-            sim_rows.append({
-                "Expiry Spot": s_exp,
-                "Intrinsic at Expiry (₹)": round(intrinsic_exp, 2),
-                "Net Expiry PnL (₹)": round(net_pnl, 2),
-                "Underlying Move (pts)": round(u_move, 2),
-                "Option Move (Delta)": round(delta_move, 2),
-                "Option Move (Delta+Gamma)": round(dg_move, 2),
-                "Move to Beat Theta": round(move_to_beat_theta, 2)
-            })
-        sim_df = pd.DataFrame(sim_rows)
+        sim_df = pd.DataFrame([{
+            "Expiry Spot": s_exp,
+            "Intrinsic at Expiry (₹)": round(max(s_exp - selected_strike, 0.0) if opt_type == "CE" else max(selected_strike - s_exp, 0.0), 2),
+            "Net Expiry PnL (₹)": round((max(s_exp - selected_strike, 0.0) if opt_type == "CE" else max(selected_strike - s_exp, 0.0)) - sim_premium, 2),
+            "Underlying Move (pts)": round(s_exp - spot, 2),
+            "Option Move (Delta)": round(sim_delta * (s_exp - spot), 2),
+            "Option Move (Delta+Gamma)": round(sim_delta * (s_exp - spot) + 0.5 * sim_gamma * ((s_exp - spot)**2), 2),
+            "Move to Beat Theta": round(move_to_beat_theta, 2)
+        } for s_exp in sim_spots])
 
         fig_e, (eax1, eax2) = plt.subplots(1, 2, figsize=(15, 5.2))
         plt.style.use("dark_background")
@@ -641,22 +657,16 @@ def render_dashboard():
         eax1.set_xticks(x_ticks)
         eax1.set_xticklabels(decay_df["Time Elapsed (%)"])
         eax1.set_title(f"Time Decay Trajectory ({selected_strike:.0f} {opt_type})", fontweight="bold", color="white")
-        eax1.set_xlabel("Time Elapsed Toward Expiry", color="lightgray")
-        eax1.set_ylabel("Option Premium (₹)", color="lightgray")
         eax1.grid(True, alpha=0.2)
         eax1.legend(framealpha=0.3)
 
         eax2.plot(sim_df["Expiry Spot"], sim_df["Net Expiry PnL (₹)"], linewidth=2.5, color="#82B1FF", label="Net PnL at Expiry (₹)")
-        eax2.fill_between(sim_df["Expiry Spot"], sim_df["Net Expiry PnL (₹)"], 0,
-                          where=(sim_df["Net Expiry PnL (₹)"] >= 0), color="#00E676", alpha=0.25, interpolate=True)
-        eax2.fill_between(sim_df["Expiry Spot"], sim_df["Net Expiry PnL (₹)"], 0,
-                          where=(sim_df["Net Expiry PnL (₹)"] < 0), color="#FF5252", alpha=0.25, interpolate=True)
+        eax2.fill_between(sim_df["Expiry Spot"], sim_df["Net Expiry PnL (₹)"], 0, where=(sim_df["Net Expiry PnL (₹)"] >= 0), color="#00E676", alpha=0.25, interpolate=True)
+        eax2.fill_between(sim_df["Expiry Spot"], sim_df["Net Expiry PnL (₹)"], 0, where=(sim_df["Net Expiry PnL (₹)"] < 0), color="#FF5252", alpha=0.25, interpolate=True)
         eax2.axhline(0, color="gray", linewidth=1)
-        eax2.axvline(spot, color="#40C4FF", linestyle="--", label=f"Current Spot ({spot:.1f})")
+        eax2.axvline(spot, color="#40C4FF", linestyle="--", label=f"Spot ({spot:.1f})")
         eax2.axvline(breakeven_spot, color="#FFAB40", linestyle="-.", label=f"Breakeven ({breakeven_spot:.1f})")
         eax2.set_title("Expiry Spot Simulation & Net PnL", fontweight="bold", color="white")
-        eax2.set_xlabel("NIFTY Spot at Expiry", color="lightgray")
-        eax2.set_ylabel("Profit / Loss (₹)", color="lightgray")
         eax2.grid(True, alpha=0.2)
         eax2.legend(framealpha=0.3)
 
@@ -666,10 +676,8 @@ def render_dashboard():
 
         t_col1, t_col2 = st.columns([1, 1.4])
         with t_col1:
-            st.markdown("#### Intraday Time Decay Schedule")
             st.dataframe(decay_df, use_container_width=True, hide_index=True)
         with t_col2:
-            st.markdown("#### Expiry Spot & Delta/Gamma Simulation Grid")
             st.dataframe(sim_df, use_container_width=True, hide_index=True)
 
     # TAB 3: THETA VS. IV-CRUSH CROSSOVER SURFACE
@@ -680,12 +688,8 @@ def render_dashboard():
             xo_strike = st.selectbox("Strike (K)", strike_list, index=default_strike_idx, key="t3_strike")
         with cc2:
             xo_opt = st.selectbox("Option Type", ["CE", "PE"], index=0, key="t3_opt")
-
         xo_row = chain[chain["STRIKE"] == xo_strike].iloc[0]
-        xo_default_iv = float(xo_row["CALL_IV"] if xo_opt == "CE" else xo_row["PUT_IV"])
-        if xo_default_iv <= 0:
-            xo_default_iv = atm_iv
-
+        xo_default_iv = float(xo_row["CALL_IV"] if xo_opt == "CE" else xo_row["PUT_IV"]) or atm_iv
         with cc3:
             xo_iv = st.number_input("Initial IV (%)", value=round(xo_default_iv, 2), step=0.25, min_value=2.0, key="t3_iv")
         with cc4:
@@ -696,231 +700,149 @@ def render_dashboard():
         xo_T0 = max(xo_dte / 365.0, 1e-6)
         xo_sigma0 = xo_iv / 100.0
         p0, _, _, vega0, theta0, _, _ = bsm_full_metrics(spot, xo_strike, xo_T0, xo_sigma0, xo_opt, r_rate)
-        instant_iv_hurdle = theta0 / max(vega0, 1e-6)
-
-        xk1, xk2, xk3, xk4 = st.columns(4)
-        xk1.metric("BSM Entry Premium", f"₹{p0:.2f}", f"Spot: ₹{spot:,.2f}")
-        xk2.metric("Daily Theta (Θ)", f"-₹{theta0:.2f} / day", "Time decay rate")
-        xk3.metric("Initial Vega (ν)", f"₹{vega0:.2f} / 1% IV", "Volatility sensitivity")
-        xk4.metric("Instant Parity Ratio (Θ / ν)", f"-{instant_iv_hurdle:.2f}% IV", "IV drop = 1D Theta")
-
         grid_size = 80
         time_fracs = np.linspace(0.01, 0.92, grid_size)
         iv_drops_pct = np.linspace(0.0, min(max_crush, xo_iv * 0.85), grid_size)
-
         T_grid, IV_drop_grid = np.meshgrid(time_fracs, iv_drops_pct)
         rem_T_grid = xo_T0 * (1.0 - T_grid)
         new_sigma_grid = np.maximum(xo_sigma0 - (IV_drop_grid / 100.0), 0.005)
-
         p_time_only = bsm_vectorized_surface(spot, xo_strike, rem_T_grid, xo_sigma0, xo_opt, r_rate)
         theta_loss_grid = p0 - p_time_only
-
         p_combined = bsm_vectorized_surface(spot, xo_strike, rem_T_grid, new_sigma_grid, xo_opt, r_rate)
-        iv_crush_loss_grid = p_time_only - p_combined
+        dominance_grid = (p_time_only - p_combined) - theta_loss_grid
         total_loss_grid = p0 - p_combined
-
-        dominance_grid = iv_crush_loss_grid - theta_loss_grid
-        time_pct_axis = time_fracs * 100.0
 
         fig_xo, (xax1, xax2) = plt.subplots(1, 2, figsize=(15.5, 5.6))
         plt.style.use("dark_background")
         fig_xo.patch.set_facecolor("#0e1117")
         xax1.set_facecolor("#0e1117")
         xax2.set_facecolor("#0e1117")
-
-        X_xo, Y_xo = np.meshgrid(time_pct_axis, iv_drops_pct)
+        X_xo, Y_xo = np.meshgrid(time_fracs * 100.0, iv_drops_pct)
         max_abs = max(np.max(np.abs(dominance_grid)), 1e-4)
-
         cf = xax1.contourf(X_xo, Y_xo, dominance_grid, levels=30, cmap="RdBu_r", vmin=-max_abs, vmax=max_abs, alpha=0.88)
-        cbar = fig_xo.colorbar(cf, ax=xax1, pad=0.02)
-        cbar.set_label("IV Bleed Loss − Theta Loss (₹)", color="lightgray")
-
-        cs = xax1.contour(X_xo, Y_xo, dominance_grid, levels=[0.0], colors=["#FFEA00"], linewidths=2.8, linestyles="-")
-        xax1.clabel(cs, fmt="  CROSSOVER (IV Bleed = Theta)  ", fontsize=9.0, colors="#FFEA00")
-
-        xax1.text(20, iv_drops_pct[-1] * 0.78, "IV-CRUSH DOMINATED\n(Quiet-Day Vol Bleed > Theta)",
-                  color="white", fontweight="bold", fontsize=9.0, bbox=dict(boxstyle="round,pad=0.3", facecolor="#b71c1c", alpha=0.75))
-        xax1.text(46, iv_drops_pct[-1] * 0.14, "THETA DOMINATED\n(√t Time Decay > IV Bleed)",
-                  color="white", fontweight="bold", fontsize=9.0, bbox=dict(boxstyle="round,pad=0.3", facecolor="#0d47a1", alpha=0.75))
-
-        xax1.set_title(f"Theta vs. IV-Crush Dominance Surface ({xo_strike:.0f} {xo_opt})", fontweight="bold", color="white")
+        fig_xo.colorbar(cf, ax=xax1, pad=0.02, label="IV Bleed Loss − Theta Loss (₹)")
+        cs = xax1.contour(X_xo, Y_xo, dominance_grid, levels=[0.0], colors=["#FFEA00"], linewidths=2.8)
+        xax1.clabel(cs, fmt="  CROSSOVER  ", fontsize=9.0, colors="#FFEA00")
+        xax1.set_title(f"Theta vs. IV-Crush Dominance ({xo_strike:.0f} {xo_opt})", fontweight="bold", color="white")
         xax1.set_xlabel("Session Time Elapsed (%)", color="lightgray")
-        xax1.set_ylabel("Intraday IV Drop / Crush (% pts)", color="lightgray")
-        xax1.grid(True, linestyle="--", alpha=0.2)
+        xax1.set_ylabel("Intraday IV Drop (% pts)", color="lightgray")
 
-        slice_indices = [0, len(iv_drops_pct) // 3, (2 * len(iv_drops_pct)) // 3, -1]
-        slice_colors = ["#40C4FF", "#00E676", "#FFAB40", "#FF5252"]
-
-        for idx, col in zip(slice_indices, slice_colors):
-            iv_drop_val = iv_drops_pct[idx]
-            rem_prem = p0 - total_loss_grid[idx, :]
-            label_txt = "0.0% IV Drop (Pure Theta)" if idx == 0 else f"-{iv_drop_val:.1f}% Intraday IV Crush"
-            xax2.plot(time_pct_axis, rem_prem, linewidth=2.3, color=col, label=label_txt)
-
-        xax2.set_title("Intraday Option Premium Decay Under IV-Crush Shocks", fontweight="bold", color="white")
+        for idx, col in zip([0, grid_size // 3, (2 * grid_size) // 3, -1], ["#40C4FF", "#00E676", "#FFAB40", "#FF5252"]):
+            xax2.plot(time_fracs * 100.0, p0 - total_loss_grid[idx, :], linewidth=2.3, color=col, label=f"-{iv_drops_pct[idx]:.1f}% IV Drop")
+        xax2.set_title("Premium Decay Under IV-Crush Shocks", fontweight="bold", color="white")
         xax2.set_xlabel("Session Time Elapsed (%)", color="lightgray")
-        xax2.set_ylabel("Remaining Option Premium (₹)", color="lightgray")
-        xax2.grid(True, linestyle="--", alpha=0.2)
+        xax2.set_ylabel("Remaining Premium (₹)", color="lightgray")
+        xax2.grid(True, alpha=0.2)
         xax2.legend(framealpha=0.3)
-
         plt.tight_layout()
         st.pyplot(fig_xo)
         plt.close(fig_xo)
-
-        milestones = [0.10, 0.25, 0.50, 0.75, 0.90]
-        summary_rows = []
-        for frac in milestones:
-            idx = np.argmin(np.abs(time_fracs - frac))
-            cross_idx = np.argmin(np.abs(dominance_grid[:, idx]))
-            cross_iv_drop = iv_drops_pct[cross_idx]
-            th_loss = theta_loss_grid[cross_idx, idx]
-            tot_loss = total_loss_grid[cross_idx, idx]
-
-            summary_rows.append({
-                "Session Elapsed": f"{int(frac*100)}%",
-                "Pure Theta Loss (₹)": round(th_loss, 2),
-                "Crossover IV Crush (pts)": f"-{cross_iv_drop:.2f}%",
-                "Combined Bleed at Crossover (₹)": round(tot_loss, 2),
-                "Remaining Option Value (₹)": round(p0 - tot_loss, 2)
-            })
-
-        st.markdown("#### Session Milestone Crossover Schedule")
-        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
 
     # TAB 4: VANNA & CHARM DEALER FLOWS
     with tab4:
         st.subheader("Second-Order Dealer Flows: Vanna (VEX) & Charm (CEX)")
         vk1, vk2, vk3 = st.columns(3)
-        vk1.metric("Net Vanna Flow (-1% IV Crush)", f"₹{vex_total:+,.2f} Cr", "Bullish Dealer Buying" if vex_total > 0 else "Bearish Dealer Selling")
-        vk2.metric("Net Charm Drift (Per 1D Elapsed)", f"₹{cex_total:+,.2f} Cr", "Upward Pinning Drift" if cex_total > 0 else "Downward Pinning Drift")
-        vk3.metric("Combined Quiet-Day Flow", f"₹{round(vex_total + cex_total, 2):+,.2f} Cr", "Net Mechanical Hedge Flow")
+        vk1.metric("IV -1 pp Hedge Shift (Nonlinear)", f"₹{vex_total:+,.2f} Cr")
+        vk2.metric("1D Time Hedge Shift (Nonlinear)", f"₹{cex_total:+,.2f} Cr")
+        vk3.metric("Combined Quiet-Day Flow", f"₹{round(vex_total + cex_total, 2):+,.2f} Cr")
 
         fig_vc, (vax1, vax2) = plt.subplots(2, 1, figsize=(14, 8), sharex=True)
         plt.style.use("dark_background")
         fig_vc.patch.set_facecolor("#0e1117")
         vax1.set_facecolor("#0e1117")
         vax2.set_facecolor("#0e1117")
+        vax1.bar(window["STRIKE"], window["NET_VEX_CR"], width=30, color=np.where(window["NET_VEX_CR"] >= 0, "#00E676", "#FF5252"), alpha=0.85)
+        vax1.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8)
+        vax1.set_title("Strike-Level Dealer Vanna Flow (-1% IV Crush, ₹ Cr)", fontweight="bold", color="white")
+        vax1.grid(True, alpha=0.2)
 
-        vax1.bar(window["STRIKE"], window["NET_VEX_CR"], width=30,
-                 color=np.where(window["NET_VEX_CR"] >= 0, "#00E676", "#FF5252"), alpha=0.85,
-                 label="Net Vanna Flow (₹ Cr per -1% IV Crush)")
-        vax1.axhline(0, color="gray", linewidth=1)
-        vax1.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:.1f}")
-        vax1.set_title("Dealer Vanna Flow by Strike (Mechanical Hedge Flow on -1% IV Crush)", fontsize=12, fontweight="bold", color="white")
-        vax1.set_ylabel("Vanna Flow (₹ Cr)", color="lightgray")
-        vax1.grid(True, linestyle="--", alpha=0.2)
-        vax1.legend(loc="upper left", framealpha=0.3)
-
-        vax2.bar(window["STRIKE"], window["NET_CEX_CR"], width=30,
-                 color=np.where(window["NET_CEX_CR"] >= 0, "#40C4FF", "#FFAB40"), alpha=0.85,
-                 label="Net Charm Drift (₹ Cr per 1 Day Elapsed)")
-        vax2.axhline(0, color="gray", linewidth=1)
-        vax2.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8, label=f"Spot: {spot:.1f}")
-        vax2.set_title("Dealer Charm Flow by Strike (Mechanical Delta Decay Drift Over Time)", fontsize=12, fontweight="bold", color="white")
-        vax2.set_xlabel("Strike Price", fontsize=11, color="lightgray")
-        vax2.set_ylabel("Charm Drift (₹ Cr)", color="lightgray")
-        vax2.grid(True, linestyle="--", alpha=0.2)
-        vax2.legend(loc="upper left", framealpha=0.3)
-
+        vax2.bar(window["STRIKE"], window["NET_CEX_CR"], width=30, color=np.where(window["NET_CEX_CR"] >= 0, "#40C4FF", "#FFAB40"), alpha=0.85)
+        vax2.axvline(spot, color="#40C4FF", linestyle="--", linewidth=1.8)
+        vax2.set_title("Strike-Level Dealer Charm Drift (1 Day Elapsed, ₹ Cr)", fontweight="bold", color="white")
+        vax2.grid(True, alpha=0.2)
         plt.tight_layout()
         st.pyplot(fig_vc)
         plt.close(fig_vc)
 
-        st.markdown("#### Strike-Level Vanna & Charm Exposure Breakdown")
-        vc_cols = ["STRIKE", "CALL_OI", "PUT_OI", "CALL_VANNA", "PUT_VANNA", "NET_VEX_CR", "CALL_CHARM", "PUT_CHARM", "NET_CEX_CR"]
-        st.dataframe(window[vc_cols].style.format("{:.4f}", subset=["CALL_VANNA", "PUT_VANNA", "CALL_CHARM", "PUT_CHARM"]).format("{:.2f}", subset=["NET_VEX_CR", "NET_CEX_CR"]), use_container_width=True, hide_index=True)
-
-    # TAB 5: 5-YEAR VOLATILITY CONE & OI CHANGE HEATMAP
+    # TAB 5: VOLATILITY CONE & OI CHANGE HEATMAP
     with tab5:
         st.subheader("5-Year NIFTY Volatility Cone & Intraday OI Change Heatmap")
         hist_df = fetch_historical_nifty()
         col_v1, col_v2 = st.columns([1.15, 1])
-
         with col_v1:
-            st.markdown("#### 5-Year Realized Volatility Cone vs. Live ATM IV")
             if not hist_df.empty and len(hist_df) > 65:
                 hist_df = hist_df.copy()
                 hist_df["RET"] = np.log(hist_df["CLOSE"] / hist_df["CLOSE"].shift(1))
                 periods = [5, 10, 20, 30, 60]
-                cone_rows = []
-                for p in periods:
-                    rv = (hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna()
-                    pct_rank = float((rv < atm_iv).mean() * 100.0)
-                    cone_rows.append({
-                        "Tenor (Days)": p,
-                        "Min RV (%)": round(float(rv.min()), 2),
-                        "25th Pct (%)": round(float(rv.quantile(0.25)), 2),
-                        "Median RV (%)": round(float(rv.median()), 2),
-                        "75th Pct (%)": round(float(rv.quantile(0.75)), 2),
-                        "Max RV (%)": round(float(rv.max()), 2),
-                        "Live IV Percentile": f"{pct_rank:.1f}%"
-                    })
-                cone_df = pd.DataFrame(cone_rows)
+                cone_df = pd.DataFrame([{
+                    "Tenor (Days)": p,
+                    "Min RV (%)": round(float((hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna().min()), 2),
+                    "25th Pct (%)": round(float((hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna().quantile(0.25)), 2),
+                    "Median RV (%)": round(float((hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna().median()), 2),
+                    "75th Pct (%)": round(float((hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna().quantile(0.75)), 2),
+                    "Max RV (%)": round(float((hist_df["RET"].rolling(p).std() * np.sqrt(252) * 100.0).dropna().max()), 2),
+                } for p in periods])
 
                 fig_cone, cax = plt.subplots(figsize=(8.5, 5.4))
                 plt.style.use("dark_background")
                 fig_cone.patch.set_facecolor("#0e1117")
                 cax.set_facecolor("#0e1117")
-
-                cax.fill_between(cone_df["Tenor (Days)"], cone_df["Min RV (%)"], cone_df["Max RV (%)"],
-                                 color="#546E7A", alpha=0.22, label="Min–Max 5Y Range")
-                cax.fill_between(cone_df["Tenor (Days)"], cone_df["25th Pct (%)"], cone_df["75th Pct (%)"],
-                                 color="#40C4FF", alpha=0.35, label="25th–75th Percentile (IQR)")
-                cax.plot(cone_df["Tenor (Days)"], cone_df["Median RV (%)"], marker="o", linewidth=2.4,
-                         color="#00E676", label="5Y Median Realized Vol")
+                cax.fill_between(cone_df["Tenor (Days)"], cone_df["Min RV (%)"], cone_df["Max RV (%)"], color="#546E7A", alpha=0.22, label="Min–Max 5Y")
+                cax.fill_between(cone_df["Tenor (Days)"], cone_df["25th Pct (%)"], cone_df["75th Pct (%)"], color="#40C4FF", alpha=0.35, label="IQR (25th–75th)")
+                cax.plot(cone_df["Tenor (Days)"], cone_df["Median RV (%)"], marker="o", linewidth=2.4, color="#00E676", label="5Y Median RV")
                 cax.axhline(atm_iv, color="#FF5252", linestyle="--", linewidth=2.2, label=f"Live ATM IV ({atm_iv:.2f}%)")
-
-                cax.set_title("NIFTY 50 5-Year Realized Volatility Cone", fontweight="bold", color="white")
-                cax.set_xlabel("Lookback Tenor (Trading Days)", color="lightgray")
-                cax.set_ylabel("Annualized Volatility (%)", color="lightgray")
-                cax.set_xticks(periods)
-                cax.grid(True, linestyle="--", alpha=0.2)
-                cax.legend(framealpha=0.3, loc="upper right")
+                cax.set_title("5-Year Realized Volatility Cone", fontweight="bold", color="white")
+                cax.legend(framealpha=0.3)
                 plt.tight_layout()
                 st.pyplot(fig_cone)
                 plt.close(fig_cone)
-
                 st.dataframe(cone_df, use_container_width=True, hide_index=True)
-            else:
-                st.warning("Historical ^NSEI data temporarily unavailable from Yahoo Finance.")
 
         with col_v2:
-            st.markdown("#### Strike-Level OI Change Heatmap")
             hm_df = window[["STRIKE", "CALL_CHG_OI", "PUT_CHG_OI"]].copy()
             hm_df["STRIKE"] = hm_df["STRIKE"].astype(int)
             hm_df = hm_df.set_index("STRIKE").sort_index(ascending=False)
-
             fig_hm, hax = plt.subplots(figsize=(7.5, 6.2))
             plt.style.use("dark_background")
             fig_hm.patch.set_facecolor("#0e1117")
             hax.set_facecolor("#0e1117")
-
-            sns.heatmap(
-                hm_df,
-                cmap="RdYlGn",
-                center=0,
-                annot=True,
-                fmt=",.0f",
-                cbar_kws={"label": "Change in Open Interest"},
-                ax=hax
-            )
-            hax.set_title("Intraday Call / Put OI Change by Strike", fontweight="bold", color="white")
-            hax.set_ylabel("Strike Price", color="lightgray")
+            sns.heatmap(hm_df, cmap="RdYlGn", center=0, annot=True, fmt=",.0f", ax=hax)
+            hax.set_title("Intraday OI Change by Strike", fontweight="bold", color="white")
             plt.tight_layout()
             st.pyplot(fig_hm)
             plt.close(fig_hm)
 
-            sr_col1, sr_col2 = st.columns(2)
-            with sr_col1:
-                st.markdown("**Top 5 Call OI Resistance**")
-                top_calls_df = chain.nlargest(5, "CALL_OI")[["STRIKE", "CALL_OI"]].copy()
-                top_calls_df["STRIKE"] = top_calls_df["STRIKE"].astype(int)
-                st.dataframe(top_calls_df, use_container_width=True, hide_index=True)
-            with sr_col2:
-                st.markdown("**Top 5 Put OI Support**")
-                top_puts_df = chain.nlargest(5, "PUT_OI")[["STRIKE", "PUT_OI"]].copy()
-                top_puts_df["STRIKE"] = top_puts_df["STRIKE"].astype(int)
-                st.dataframe(top_puts_df, use_container_width=True, hide_index=True)
+    # TAB 6: NONLINEAR SCENARIO ANALYSIS & MARKET COMMENTARY
+    with tab6:
+        st.subheader("Nonlinear Scenario Hedge Repricing")
+        s1, s2, s3 = st.columns(3)
+        shock = s1.slider("Spot Change (points)", -500, 500, 0, 50)
+        iv_shock = s2.slider("IV Change (percentage points)", -5.0, 5.0, -1.0, 0.5)
+        elapsed = s3.slider("Elapsed Calendar Days", 0.0, max(0.2, min(5.0, cur_T * 365.25 * 0.99)), min(1.0, cur_T * 365.25 * 0.5), 0.1)
+
+        combined_shift = compute_hedge_shift(chain, spot, cur_T, r_rate, lot_size, atm_iv, iv_shock, elapsed, shock)
+        st.metric("Combined Scenario Hedge Adjustment (₹ Cr notional)", f"{combined_shift:+,.2f}")
+        st.caption("Negative indicates modelled hedge reduction/selling; positive indicates buying. Represents a change in notional hedge, not guaranteed market turnover.")
+
+        st.divider()
+        st.subheader("Rule-Based Market Commentary")
+        st.write(f"**Data Source:** {data_source_label}. Spot input: ₹{spot:,.2f}; Expiry: {expiry_date:%d %b %Y}; Remaining time: {cur_T*365.25:.2f} calendar days.")
+        regime = "positive" if gex_total > 0 else "negative" if gex_total < 0 else "approximately neutral"
+        st.write(f"**Gamma Regime:** Aggregate estimated dealer gamma is **{regime}** (₹{gex_total:,.1f} Cr per 1% spot move). " + ("Under the assumed book, delta hedging tends to oppose spot moves." if gex_total > 0 else "Under the assumed book, delta hedging can reinforce spot moves." if gex_total < 0 else "The net modelled gamma effect is small."))
+        st.write(f"**Concentration:** Maximum absolute assumed call gamma is at **{call_wall:,.0f}**; maximum absolute put gamma is at **{put_wall:,.0f}**. These are positioning concentrations, not proven support or resistance.")
+        st.write("**Aggregate Gamma Flip:** " + (f"Nearest modelled zero crossing is around **{gamma_flip:,.1f}** (searched over ±15% of spot via Brent's method)." if gamma_flip is not None else "No aggregate zero crossing found within ±15% of current spot."))
+        st.write(f"**Volatility Scenario (-1 pp IV):** Implies a notional hedge adjustment of **₹{vex_total:+,.1f} Cr**, holding spot and other inputs constant.")
+        st.write(f"**Time Scenario (+1 calendar day):** Implies a notional hedge adjustment of **₹{cex_total:+,.1f} Cr**, holding spot and IV constant.")
+
+        if vex_total * cex_total < 0:
+            st.info("**Mixed drivers:** The IV and time scenarios point in opposite directions. Avoid inferring a single directional bias.")
+        else:
+            st.info("**Aligned drivers:** The IV and time scenarios share the same sign under the model assumptions; this is not a price forecast.")
+
+        if is_demo:
+            st.error("Confidence: illustrative only. Open interest and IV are synthetic; commentary should not be used as live market analysis.")
+        else:
+            st.warning("Confidence: conditional. Uploaded or live OI may be delayed; actual dealer inventory, hedging instruments, and execution are unobserved.")
 
 if live_1s_stream and use_hdfc_live:
     @st.fragment(run_every=1)
