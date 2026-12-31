@@ -796,12 +796,11 @@ try:
     master, diagnostics = load_security_master()
 
     st.subheader("🔍 Security Master Diagnostics")
-
     st.json(diagnostics)
 
     if master.empty:
-    st.error("No valid NIFTY option contracts found.")
-    st.stop()
+        st.error("No valid NIFTY option contracts found.")
+        st.stop()
 
     spot = fetch_nifty_spot()
 
