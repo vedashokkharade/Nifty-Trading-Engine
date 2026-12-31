@@ -62,13 +62,29 @@ NIFTY_SPOT_TOKEN = str(
 # 3. SECURITY MASTER
 # ============================================================
 
+# ============================================================
+# 3. SECURITY MASTER
+# ============================================================
+
 @st.cache_data(ttl=43200)
 def load_security_master():
 
+    file_path = "ir-security-master.csv"
+
     df = pd.read_csv(
-        "ir-security-master.csv",
+        file_path,
         low_memory=False,
         dtype=str
+    )
+
+    # Diagnostic 1: Total rows
+    total_rows = len(df)
+
+    # Clean column names
+    df.columns = (
+        df.columns
+        .str.strip()
+        .str.lower()
     )
 
     required = [
@@ -93,6 +109,7 @@ def load_security_master():
             + ", ".join(missing)
         )
 
+    # Clean text fields
     for col in [
         "exchange",
         "symbol_name",
@@ -107,35 +124,50 @@ def load_security_master():
             .str.upper()
         )
 
-    df = df[
+    # Diagnostic 2: NSE rows
+    nse_rows = (
+        df["exchange"] == "NSE"
+    ).sum()
+
+    # Diagnostic 3: NIFTY rows
+    nifty_rows = (
+        df["symbol_name"] == "NIFTY"
+    ).sum()
+
+    # Diagnostic 4: NIFTY options
+    filtered = df[
         (df["exchange"] == "NSE")
         & (df["symbol_name"] == "NIFTY")
         & (df["instrument_segment"] == "OPTIDX")
     ].copy()
 
-    df["security_id"] = (
-        df["security_id"]
-        .astype(str)
-        .str.strip()
-    )
+    filtered_rows = len(filtered)
 
-    df["strike_price"] = pd.to_numeric(
-        df["strike_price"],
+    # Convert numerical columns
+    filtered["strike_price"] = pd.to_numeric(
+        filtered["strike_price"],
         errors="coerce"
     )
 
-    df["lot_size"] = pd.to_numeric(
-        df["lot_size"],
+    filtered["lot_size"] = pd.to_numeric(
+        filtered["lot_size"],
         errors="coerce"
     )
 
-    df["expiry_date"] = pd.to_datetime(
-        df["expiry_date"],
+    # Parse expiry dates
+    filtered["expiry_date"] = pd.to_datetime(
+        filtered["expiry_date"],
         format="%d/%m/%y",
         errors="coerce"
     )
 
-    df = df.dropna(
+    filtered["security_id"] = (
+        filtered["security_id"]
+        .astype(str)
+        .str.strip()
+    )
+
+    filtered = filtered.dropna(
         subset=[
             "strike_price",
             "expiry_date",
@@ -143,14 +175,17 @@ def load_security_master():
         ]
     )
 
-    if df.empty:
-        raise ValueError(
-            "No NIFTY option contracts found "
-            "in the security master."
-        )
+    valid_rows = len(filtered)
 
-    return df
+    diagnostics = {
+        "Total Security Master Rows": total_rows,
+        "NSE Rows": int(nse_rows),
+        "NIFTY Symbol Rows": int(nifty_rows),
+        "NIFTY OPTIDX Rows": filtered_rows,
+        "Valid NIFTY Option Rows": valid_rows
+    }
 
+    return filtered, diagnostics
 
 # ============================================================
 # 4. INVESTRIGHT ERROR HANDLING
@@ -758,7 +793,15 @@ try:
 
     now = datetime.now(IST)
 
-    master = load_security_master()
+    master, diagnostics = load_security_master()
+
+    st.subheader("🔍 Security Master Diagnostics")
+
+    st.json(diagnostics)
+
+    if master.empty:
+    st.error("No valid NIFTY option contracts found.")
+    st.stop()
 
     spot = fetch_nifty_spot()
 
