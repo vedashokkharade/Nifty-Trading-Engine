@@ -160,8 +160,25 @@ def fetch_ltp(tokens):
 
     result = response.json()
 
-    items = result.get("data", [])
+# Check whether InvestRight reported an API error.
+meta = result.get("meta", {})
 
+if meta.get("statusCode") != "OK":
+    raise ValueError(
+        "InvestRight API status: "
+        + str(meta.get("statusCode"))
+        + " | Message: "
+        + str(meta.get("statusMsg"))
+    )
+
+items = result.get("data", [])
+
+if not items:
+    raise ValueError(
+        "InvestRight returned no market data "
+        "for the requested instrument token."
+    )
+    
     if not isinstance(items, list):
         raise ValueError(
             "Unexpected InvestRight API response."
