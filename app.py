@@ -181,21 +181,19 @@ def fetch_ltp(tokens):
 
 def fetch_nifty_spot():
 
-    # NIFTY spot token from your previous implementation.
-    # Verify against the latest InvestRight instrument master.
-
     quotes = fetch_ltp(["26000"])
 
     item = quotes.get("26000")
 
     if item is None:
         raise ValueError(
-            "NIFTY spot quote unavailable."
+            "NIFTY spot quote unavailable. "
+            "The InvestRight API did not return "
+            "a quote for token 26000. "
+            f"Returned tokens: {list(quotes.keys())}"
         )
 
-    spot = float(
-        item.get("ltp", 0)
-    )
+    spot = float(item.get("ltp", 0))
 
     if spot <= 0:
         raise ValueError(
@@ -203,7 +201,6 @@ def fetch_nifty_spot():
         )
 
     return spot
-
 
 # ============================================================
 # 6. BLACK-SCHOLES-MERTON ENGINE
