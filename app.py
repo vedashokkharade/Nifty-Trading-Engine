@@ -1,14 +1,15 @@
 # ============================================================
-# NIFTY 50 TRADING ENGINE
-# HDFC SECURITIES INVESTRIGHT API
+# NIFTY 50 QUANTITATIVE TRADING ENGINE
+# Yahoo Finance Research Edition
 # ============================================================
 
 import streamlit as st
+import yfinance as yf
 import pandas as pd
 import numpy as np
-import requests
-import matplotlib.pyplot as plt
+import plotly.graph_objects as go
 
+from plotly.subplots import make_subplots
 from scipy.stats import norm
 from scipy.optimize import brentq
 from datetime import datetime
@@ -16,376 +17,245 @@ from zoneinfo import ZoneInfo
 
 
 # ============================================================
-# 1. APPLICATION CONFIGURATION
+# 1. CONFIGURATION
 # ============================================================
 
 st.set_page_config(
-    page_title="NIFTY 50 Trading Engine",
+    page_title="NIFTY 50 Quantitative Trading Engine",
     page_icon="📈",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
 IST = ZoneInfo("Asia/Kolkata")
 
-BASE_URL = "https://developer.hdfcsec.com/oapi/v1"
+NIFTY_TICKER = "^NSEI"
 
 CRORE = 10000000
 
-plt.style.use("dark_background")
+st.title("📈 NIFTY 50 Quantitative Trading Engine")
+
+st.caption(
+    "Yahoo Finance Research Edition | "
+    "Quantitative Market Analysis | "
+    "Options Analytics"
+)
 
 
 # ============================================================
-# 2. STREAMLIT SECRETS
+# 2. DOWNLOAD NIFTY DATA
 # ============================================================
 
-API_KEY = str(
-    st.secrets.get("HDFC_API_KEY", "")
-).strip()
+@st.cache_data(ttl=300)
+def fetch_nifty_data(period, interval):
 
-API_SECRET = str(
-    st.secrets.get("HDFC_API_SECRET", "")
-).strip()
+    ticker = yf.Ticker(NIFTY_TICKER)
 
-ACCESS_TOKEN = str(
-    st.secrets.get("HDFC_ACCESS_TOKEN", "")
-).strip()
-
-NIFTY_SPOT_TOKEN = str(
-    st.secrets.get(
-        "HDFC_NIFTY_SPOT_TOKEN",
-        "NIFTYEQEQNR"
-    )
-).strip()
-
-
-# ============================================================
-# 3. SECURITY MASTER
-# ============================================================
-
-# ============================================================
-# 3. SECURITY MASTER
-# ============================================================
-
-@st.cache_data(ttl=43200)
-def load_security_master():
-
-    file_path = "ir-security-master.csv"
-
-    df = pd.read_csv(
-        file_path,
-        low_memory=False,
-        dtype=str
+    df = ticker.history(
+        period=period,
+        interval=interval,
+        auto_adjust=False
     )
 
-    # Diagnostic 1: Total rows
-    total_rows = len(df)
+    if df is None or df.empty:
 
-    # Clean column names
-    df.columns = (
-        df.columns
-        .str.strip()
-        .str.lower()
-    )
+        raise ValueError(
+            "Yahoo Finance returned no NIFTY data."
+        )
+
+    df = df.copy().sort_index()
 
     required = [
-        "exchange",
-        "symbol_name",
-        "instrument_segment",
-        "security_id",
-        "expiry_date",
-        "strike_price",
-        "option_type",
-        "lot_size"
+        "Open",
+        "High",
+        "Low",
+        "Close"
     ]
 
-    missing = [
-        col for col in required
-        if col not in df.columns
-    ]
+    for col in required:
 
-    if missing:
+        if col not in df.columns:
+
+            raise ValueError(
+                f"Missing market-data column: {col}"
+            )
+
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        )
+
+    df = df.dropna(
+        subset=required
+    )
+
+    if df.empty:
+
         raise ValueError(
-            "Security Master missing columns: "
-            + ", ".join(missing)
+            "No valid NIFTY price records available."
         )
 
-    # Clean text fields
-    for col in [
-        "exchange",
-        "symbol_name",
-        "instrument_segment",
-        "option_type"
-    ]:
-
-        df[col] = (
-            df[col]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-        )
-
-    # Diagnostic 2: NSE rows
-    nse_rows = (
-        df["exchange"] == "NSE"
-    ).sum()
-
-    # Diagnostic 3: NIFTY rows
-    nifty_rows = (
-        df["symbol_name"] == "NIFTY"
-    ).sum()
-
-    # Diagnostic 4: NIFTY options
-    filtered = df[
-        (df["exchange"] == "NSE")
-        & (df["symbol_name"] == "NIFTY")
-        & (df["instrument_segment"] == "OPTIDX")
-    ].copy()
-
-    filtered_rows = len(filtered)
-
-    # Convert numerical columns
-    filtered["strike_price"] = pd.to_numeric(
-        filtered["strike_price"],
-        errors="coerce"
-    )
-
-    filtered["lot_size"] = pd.to_numeric(
-        filtered["lot_size"],
-        errors="coerce"
-    )
-
-    # Parse expiry dates
-    filtered["expiry_date"] = pd.to_datetime(
-        filtered["expiry_date"],
-        format="%d/%m/%y",
-        errors="coerce"
-    )
-
-    filtered["security_id"] = (
-        filtered["security_id"]
-        .astype(str)
-        .str.strip()
-    )
-
-    filtered = filtered.dropna(
-        subset=[
-            "strike_price",
-            "expiry_date",
-            "lot_size"
-        ]
-    )
-
-    valid_rows = len(filtered)
-
-    diagnostics = {
-        "Total Security Master Rows": total_rows,
-        "NSE Rows": int(nse_rows),
-        "NIFTY Symbol Rows": int(nifty_rows),
-        "NIFTY OPTIDX Rows": filtered_rows,
-        "Valid NIFTY Option Rows": valid_rows
-    }
-
-    return filtered, diagnostics
-
-# ============================================================
-# 4. INVESTRIGHT ERROR HANDLING
-# ============================================================
-
-def extract_api_error(response):
-
-    try:
-        result = response.json()
-    except ValueError:
-        return "Non-JSON API error response"
-
-    if not isinstance(result, dict):
-        return "Unexpected API error format"
-
-    meta = result.get("meta", {})
-
-    if not isinstance(meta, dict):
-        meta = {}
-
-    # Return only recognised diagnostic fields.
-    # Do not expose the complete API response.
-
-    status = meta.get("statusCode", "Unknown")
-
-    message = (
-        meta.get("statusMsg")
-        or result.get("displayMessage")
-        or result.get("message")
-        or "No additional error details"
-    )
-
-    return (
-        f"Status: {str(status)[:100]} | "
-        f"Message: {str(message)[:300]}"
-    )
+    return df
 
 
 # ============================================================
-# 5. INVESTRIGHT FETCH LTP
+# 3. TECHNICAL INDICATORS
 # ============================================================
 
-def fetch_ltp(tokens, exchange="NSE"):
+def calculate_indicators(df, interval):
 
-    if not API_KEY or not ACCESS_TOKEN:
+    result = df.copy()
 
-        raise ValueError(
-            "API Key or Access Token missing "
-            "from Streamlit Secrets."
-        )
+    close = result["Close"]
 
-    url = f"{BASE_URL}/fetch-ltp"
+    # Moving averages
 
-    headers = {
-        "Authorization": ACCESS_TOKEN,
-        "Content-Type": "application/json",
-        "User-Agent": (
-            "Mozilla/5.0 "
-            "(Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 "
-            "(KHTML, like Gecko) "
-            "Chrome/123.0.0.0 Safari/537.36"
-        )
-    }
-
-    payload = {
-        "data": [
-            {
-                "exchange": exchange,
-                "token": str(token)
-            }
-            for token in tokens
-        ]
-    }
-
-    try:
-
-        response = requests.put(
-            url,
-            params={"api_key": API_KEY},
-            headers=headers,
-            json=payload,
-            timeout=20
-        )
-
-    except requests.exceptions.RequestException:
-
-        raise ValueError(
-            "Could not connect to InvestRight."
-        )
-
-    if not response.ok:
-
-        error_message = extract_api_error(response)
-
-        raise ValueError(
-            f"InvestRight HTTP {response.status_code}: "
-            f"{error_message}"
-        )
-
-    try:
-        result = response.json()
-    except ValueError:
-        raise ValueError(
-            "InvestRight returned invalid JSON."
-        )
-
-    if not isinstance(result, dict):
-        raise ValueError(
-            "Unexpected InvestRight response."
-        )
-
-    meta = result.get("meta", {})
-
-    if not isinstance(meta, dict):
-        meta = {}
-
-    status = meta.get("statusCode")
-
-    if status is not None and status != "OK":
-
-        raise ValueError(
-            "InvestRight API status: "
-            + str(status)
-        )
-
-    items = result.get("data", [])
-
-    if not isinstance(items, list):
-        raise ValueError(
-            "Unexpected market-data format."
-        )
-
-    if not items:
-
-        raise ValueError(
-            "InvestRight returned no market data "
-            "for the requested instrument."
-        )
-
-    quotes = {}
-
-    for item in items:
-
-        if not isinstance(item, dict):
-            continue
-
-        token = item.get("token")
-
-        if token is None:
-            continue
-
-        quotes[str(token)] = item
-
-    return quotes
-
-
-# ============================================================
-# 6. NIFTY SPOT
-# ============================================================
-
-def fetch_nifty_spot():
-
-    quotes = fetch_ltp(
-        [NIFTY_SPOT_TOKEN],
-        exchange="NSE"
+    result["SMA20"] = (
+        close.rolling(20).mean()
     )
 
-    item = quotes.get(NIFTY_SPOT_TOKEN)
-
-    if item is None:
-
-        raise ValueError(
-            "NIFTY spot quote unavailable. "
-            "The requested identifier was not "
-            "returned by InvestRight."
-        )
-
-    spot = pd.to_numeric(
-        item.get("ltp"),
-        errors="coerce"
+    result["SMA50"] = (
+        close.rolling(50).mean()
     )
 
-    if not np.isfinite(spot) or spot <= 0:
+    result["SMA200"] = (
+        close.rolling(200).mean()
+    )
 
-        raise ValueError(
-            "Invalid NIFTY spot price."
+    # Exponential moving averages
+
+    result["EMA12"] = (
+        close.ewm(
+            span=12,
+            adjust=False
+        ).mean()
+    )
+
+    result["EMA26"] = (
+        close.ewm(
+            span=26,
+            adjust=False
+        ).mean()
+    )
+
+    # MACD
+
+    result["MACD"] = (
+        result["EMA12"]
+        - result["EMA26"]
+    )
+
+    result["MACD_SIGNAL"] = (
+        result["MACD"]
+        .ewm(
+            span=9,
+            adjust=False
         )
+        .mean()
+    )
 
-    return float(spot)
+    result["MACD_HIST"] = (
+        result["MACD"]
+        - result["MACD_SIGNAL"]
+    )
+
+    # RSI using Wilder-style smoothing
+
+    delta = close.diff()
+
+    gain = delta.clip(lower=0)
+
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    rs = (
+        avg_gain
+        / avg_loss.replace(0, np.nan)
+    )
+
+    result["RSI"] = (
+        100 - 100 / (1 + rs)
+    )
+
+    result.loc[
+        (avg_loss == 0) & (avg_gain > 0),
+        "RSI"
+    ] = 100
+
+    result.loc[
+        (avg_loss == 0) & (avg_gain == 0),
+        "RSI"
+    ] = 50
+
+    # Log returns
+
+    result["LOG_RETURN"] = np.log(
+        close / close.shift(1)
+    )
+
+    # Annualised historical volatility
+
+    periods_per_year = (
+        52 if interval == "1wk" else 252
+    )
+
+    result["HV20"] = (
+        result["LOG_RETURN"]
+        .rolling(20)
+        .std()
+        * np.sqrt(periods_per_year)
+        * 100
+    )
+
+    # Bollinger bands
+
+    rolling_std = (
+        close.rolling(20).std()
+    )
+
+    result["BB_UPPER"] = (
+        result["SMA20"]
+        + 2 * rolling_std
+    )
+
+    result["BB_LOWER"] = (
+        result["SMA20"]
+        - 2 * rolling_std
+    )
+
+    return result
 
 
 # ============================================================
-# 7. BLACK-SCHOLES-MERTON
+# 4. BLACK-SCHOLES-MERTON MODEL
 # ============================================================
 
-def bsm_metrics(S, K, T, sigma, r, option_type):
+def bsm_metrics(
+    S,
+    K,
+    T,
+    sigma,
+    r,
+    option_type
+):
 
     if min(S, K, T, sigma) <= 0:
-        raise ValueError("Invalid BSM inputs.")
+
+        raise ValueError(
+            "Spot, strike, time and volatility "
+            "must be positive."
+        )
 
     sqrt_T = np.sqrt(T)
 
@@ -394,85 +264,130 @@ def bsm_metrics(S, K, T, sigma, r, option_type):
         + (r + 0.5 * sigma**2) * T
     ) / (sigma * sqrt_T)
 
-    d2 = d1 - sigma * sqrt_T
+    d2 = (
+        d1 - sigma * sqrt_T
+    )
 
     pdf = norm.pdf(d1)
 
-    gamma = pdf / (S * sigma * sqrt_T)
+    gamma = (
+        pdf
+        / (S * sigma * sqrt_T)
+    )
 
-    vega = S * pdf * sqrt_T / 100
+    vega = (
+        S * pdf * sqrt_T / 100
+    )
 
-    vanna = -pdf * d2 / sigma
+    # Vanna: derivative of delta with
+    # respect to volatility.
+
+    vanna = (
+        -pdf * d2 / sigma
+    )
+
+    # Time derivative of d1
 
     dd1_dT = (
-        (r + sigma**2 / 2)
+        (r + 0.5 * sigma**2)
         / (2 * sigma * sqrt_T)
         -
         np.log(S / K)
         / (2 * sigma * T**1.5)
     )
 
-    charm = -pdf * dd1_dT
+    # Calendar-time charm:
+    # derivative of delta as expiry approaches.
+
+    charm = (
+        -pdf * dd1_dT / 365
+    )
 
     if option_type == "CE":
 
         price = (
             S * norm.cdf(d1)
             -
-            K * np.exp(-r * T) * norm.cdf(d2)
+            K
+            * np.exp(-r * T)
+            * norm.cdf(d2)
         )
 
         delta = norm.cdf(d1)
 
         theta = (
-            -S * pdf * sigma / (2 * sqrt_T)
+            -S * pdf * sigma
+            / (2 * sqrt_T)
             -
-            r * K * np.exp(-r * T) * norm.cdf(d2)
+            r
+            * K
+            * np.exp(-r * T)
+            * norm.cdf(d2)
         )
 
     else:
 
         price = (
-            K * np.exp(-r * T) * norm.cdf(-d2)
+            K
+            * np.exp(-r * T)
+            * norm.cdf(-d2)
             -
             S * norm.cdf(-d1)
         )
 
-        delta = norm.cdf(d1) - 1
+        delta = (
+            norm.cdf(d1) - 1
+        )
 
         theta = (
-            -S * pdf * sigma / (2 * sqrt_T)
+            -S * pdf * sigma
+            / (2 * sqrt_T)
             +
-            r * K * np.exp(-r * T) * norm.cdf(-d2)
+            r
+            * K
+            * np.exp(-r * T)
+            * norm.cdf(-d2)
         )
 
     return {
-        "price": price,
-        "delta": delta,
-        "gamma": gamma,
-        "vega": vega,
-        "theta": theta / 365,
-        "vanna": vanna,
-        "charm": charm / 365
+        "PRICE": price,
+        "DELTA": delta,
+        "GAMMA": gamma,
+        "VEGA": vega,
+        "THETA": theta / 365,
+        "VANNA": vanna,
+        "CHARM": charm
     }
 
 
 # ============================================================
-# 8. IMPLIED VOLATILITY
+# 5. IMPLIED VOLATILITY SOLVER
 # ============================================================
 
-def solve_iv(price, S, K, T, r, option_type):
+def solve_iv(
+    market_price,
+    S,
+    K,
+    T,
+    r,
+    option_type
+):
 
-    if price <= 0:
+    if market_price <= 0:
         return np.nan
 
     def objective(vol):
 
         return (
             bsm_metrics(
-                S, K, T, vol, r, option_type
-            )["price"]
-            - price
+                S,
+                K,
+                T,
+                vol,
+                r,
+                option_type
+            )["PRICE"]
+            - market_price
         )
 
     try:
@@ -489,150 +404,87 @@ def solve_iv(price, S, K, T, r, option_type):
 
 
 # ============================================================
-# 9. BUILD OPTION CHAIN
+# 6. HYPOTHETICAL OPTIONS SCENARIO
 # ============================================================
 
-def build_option_chain(
-    master,
+def build_scenario_chain(
     spot,
-    expiry,
     strike_window,
-    T,
-    r
+    strike_step,
+    days_to_expiry,
+    volatility,
+    risk_free_rate,
+    call_oi,
+    put_oi,
+    lot_size
 ):
 
-    contracts = master[
-        master["expiry_date"].dt.date
-        == expiry.date()
-    ].copy()
-
-    atm = round(spot / 50) * 50
-
-    contracts = contracts[
-        contracts["strike_price"].between(
-            atm - strike_window,
-            atm + strike_window
-        )
-    ]
-
-    contracts = contracts[
-        contracts["option_type"].isin(
-            ["CE", "PE"]
-        )
-    ]
-
-    if contracts.empty:
-        raise ValueError(
-            "No option contracts found."
-        )
-
-    tokens = (
-        contracts["security_id"]
-        .unique()
-        .tolist()
+    atm = (
+        round(spot / strike_step)
+        * strike_step
     )
 
-    quotes = {}
+    strikes = np.arange(
+        atm - strike_window,
+        atm + strike_window + strike_step,
+        strike_step
+    )
 
-    for start in range(0, len(tokens), 50):
-
-        batch = tokens[start:start + 50]
-
-        quotes.update(fetch_ltp(batch))
+    T = (
+        days_to_expiry / 365
+    )
 
     rows = []
 
-    for _, contract in contracts.iterrows():
+    for strike in strikes:
 
-        token = str(contract["security_id"])
+        for option_type in ["CE", "PE"]:
 
-        quote = quotes.get(token)
+            metrics = bsm_metrics(
+                spot,
+                strike,
+                T,
+                volatility,
+                risk_free_rate,
+                option_type
+            )
 
-        if quote is None:
-            continue
+            oi = (
+                call_oi
+                if option_type == "CE"
+                else put_oi
+            )
 
-        ltp = pd.to_numeric(
-            quote.get("ltp"),
-            errors="coerce"
-        )
+            row = {
+                "STRIKE": float(strike),
+                "TYPE": option_type,
+                "OI": float(oi),
+                "LOT_SIZE": int(lot_size),
+                "IV": volatility,
+                "LTP": metrics["PRICE"]
+            }
 
-        oi = pd.to_numeric(
-            quote.get("oi"),
-            errors="coerce"
-        )
+            row.update(metrics)
 
-        if not np.isfinite(ltp) or ltp <= 0:
-            continue
-
-        option_type = contract["option_type"]
-
-        strike = float(contract["strike_price"])
-
-        iv = solve_iv(
-            float(ltp),
-            spot,
-            strike,
-            T,
-            r,
-            option_type
-        )
-
-        if not np.isfinite(iv):
-            continue
-
-        metrics = bsm_metrics(
-            spot,
-            strike,
-            T,
-            iv,
-            r,
-            option_type
-        )
-
-        row = {
-            "STRIKE": strike,
-            "TYPE": option_type,
-            "LTP": float(ltp),
-            "OI": (
-                float(oi)
-                if np.isfinite(oi)
-                else np.nan
-            ),
-            "IV": iv,
-            "LOT_SIZE": int(contract["lot_size"])
-        }
-
-        for greek in [
-            "delta",
-            "gamma",
-            "vega",
-            "theta",
-            "vanna",
-            "charm"
-        ]:
-
-            row[greek.upper()] = metrics[greek]
-
-        rows.append(row)
-
-    if not rows:
-        raise ValueError(
-            "No valid option quotes returned."
-        )
+            rows.append(row)
 
     return pd.DataFrame(rows)
 
 
 # ============================================================
-# 10. DEALER EXPOSURE
+# 7. EXPOSURE CALCULATIONS
 # ============================================================
 
-def calculate_exposure(chain, spot):
+def calculate_exposures(
+    chain,
+    spot
+):
 
     result = chain.copy()
 
-    # Illustrative positioning assumption only.
-    # Actual dealer positions are not observable.
+    # Illustrative assumption only:
+    # positive call exposure and
+    # negative put exposure.
 
     result["DEALER_SIGN"] = np.where(
         result["TYPE"] == "CE",
@@ -643,8 +495,8 @@ def calculate_exposure(chain, spot):
     result["GEX_CR"] = (
         result["DEALER_SIGN"]
         * result["OI"]
-        * result["GAMMA"]
         * result["LOT_SIZE"]
+        * result["GAMMA"]
         * spot**2
         * 0.01
         / CRORE
@@ -653,8 +505,8 @@ def calculate_exposure(chain, spot):
     result["DEX_CR"] = (
         result["DEALER_SIGN"]
         * result["OI"]
-        * result["DELTA"]
         * result["LOT_SIZE"]
+        * result["DELTA"]
         * spot
         / CRORE
     )
@@ -663,21 +515,21 @@ def calculate_exposure(chain, spot):
 
 
 # ============================================================
-# 11. GAMMA FLIP
+# 8. GAMMA FLIP
 # ============================================================
 
-def calculate_gamma_flip(chain, spot, T, r):
-
-    valid = chain.dropna(subset=["OI"])
-
-    if valid.empty:
-        return np.nan
+def calculate_gamma_flip(
+    chain,
+    spot,
+    T,
+    r
+):
 
     def total_gex(test_spot):
 
         total = 0.0
 
-        for _, row in valid.iterrows():
+        for _, row in chain.iterrows():
 
             gamma = bsm_metrics(
                 test_spot,
@@ -686,13 +538,13 @@ def calculate_gamma_flip(chain, spot, T, r):
                 row["IV"],
                 r,
                 row["TYPE"]
-            )["gamma"]
+            )["GAMMA"]
 
             total += (
                 row["DEALER_SIGN"]
                 * row["OI"]
-                * gamma
                 * row["LOT_SIZE"]
+                * gamma
                 * test_spot**2
                 * 0.01
                 / CRORE
@@ -742,10 +594,45 @@ def calculate_gamma_flip(chain, spot, T, r):
 
 
 # ============================================================
-# 12. SIDEBAR
+# 9. SIDEBAR CONTROLS
 # ============================================================
 
-st.sidebar.header("⚙️ Engine Controls")
+st.sidebar.header(
+    "⚙️ Engine Controls"
+)
+
+period = st.sidebar.selectbox(
+    "Historical Data Period",
+    [
+        "1mo",
+        "3mo",
+        "6mo",
+        "1y",
+        "2y",
+        "5y"
+    ],
+    index=3
+)
+
+interval = st.sidebar.selectbox(
+    "Chart Interval",
+    ["1d", "1wk"],
+    index=0
+)
+
+if st.sidebar.button(
+    "🔄 Refresh Market Data"
+):
+
+    fetch_nifty_data.clear()
+
+    st.rerun()
+
+st.sidebar.divider()
+
+st.sidebar.header(
+    "Options Scenario Controls"
+)
 
 strike_window = st.sidebar.slider(
     "Strike Window (± Points)",
@@ -755,156 +642,190 @@ strike_window = st.sidebar.slider(
     100
 )
 
+strike_step = st.sidebar.selectbox(
+    "Strike Interval",
+    [50, 100],
+    index=0
+)
+
+days_to_expiry = st.sidebar.number_input(
+    "Days to Expiry",
+    min_value=1,
+    max_value=365,
+    value=7
+)
+
+assumed_iv = st.sidebar.number_input(
+    "Assumed Implied Volatility (%)",
+    min_value=1.0,
+    max_value=200.0,
+    value=15.0,
+    step=0.5
+) / 100
+
 risk_free_rate = st.sidebar.number_input(
     "Risk-Free Rate (%)",
+    min_value=0.0,
+    max_value=30.0,
     value=6.5,
     step=0.1
 ) / 100
 
-st.sidebar.button("Refresh InvestRight Data")
-
-
-# ============================================================
-# 13. MAIN DASHBOARD
-# ============================================================
-
-st.title("📈 NIFTY 50 Trading Engine")
-
-st.caption(
-    "HDFC Securities InvestRight API | "
-    "Quantitative Options Analytics"
+call_oi = st.sidebar.number_input(
+    "Hypothetical Call OI (Contracts)",
+    min_value=0,
+    value=10000,
+    step=1000
 )
 
-if not API_KEY or not ACCESS_TOKEN:
+put_oi = st.sidebar.number_input(
+    "Hypothetical Put OI (Contracts)",
+    min_value=0,
+    value=10000,
+    step=1000
+)
 
-    st.error(
-        "Configure HDFC_API_KEY and "
-        "HDFC_ACCESS_TOKEN in Streamlit Secrets."
-    )
-
-    st.stop()
+lot_size = st.sidebar.number_input(
+    "Assumed Lot Size",
+    min_value=1,
+    value=65,
+    step=1
+)
 
 
 # ============================================================
-# 14. FETCH MARKET DATA
+# 10. FETCH YAHOO FINANCE DATA
 # ============================================================
 
 try:
 
-    now = datetime.now(IST)
+    with st.spinner(
+        "Loading NIFTY market data..."
+    ):
 
-    master, diagnostics = load_security_master()
-
-    st.subheader("🔍 Security Master Diagnostics")
-    st.json(diagnostics)
-
-    if master.empty:
-        st.error("No valid NIFTY option contracts found.")
-        st.stop()
-
-    spot = fetch_nifty_spot()
-
-    expiries = sorted(
-        pd.Timestamp(date)
-        for date in master["expiry_date"].unique()
-        if pd.Timestamp(date).date() >= now.date()
-    )
-
-    valid_expiries = []
-
-    for expiry in expiries:
-
-        expiry_dt = datetime(
-            expiry.year,
-            expiry.month,
-            expiry.day,
-            15,
-            30,
-            tzinfo=IST
+        market = fetch_nifty_data(
+            period,
+            interval
         )
 
-        if expiry_dt > now:
-            valid_expiries.append(
-                (expiry, expiry_dt)
-            )
-
-    if not valid_expiries:
-        raise ValueError(
-            "No unexpired NIFTY contracts found."
+        market = calculate_indicators(
+            market,
+            interval
         )
-
-    expiry, expiry_dt = valid_expiries[0]
-
-    T = max(
-        (expiry_dt - now).total_seconds()
-        / (365.25 * 86400),
-        1e-8
-    )
-
-    chain = build_option_chain(
-        master,
-        spot,
-        expiry,
-        strike_window,
-        T,
-        risk_free_rate
-    )
-
-    chain = calculate_exposure(
-        chain,
-        spot
-    )
 
 except Exception as error:
 
     st.error(
-        f"InvestRight Data Error: {error}"
+        f"Market Data Error: {error}"
     )
 
     st.stop()
 
 
 # ============================================================
-# 15. MARKET SUMMARY
+# 11. MARKET SUMMARY
 # ============================================================
 
-st.caption(
-    f"Expiry: {expiry:%d %b %Y} | "
-    f"Updated: {now:%H:%M:%S} IST"
+spot = float(
+    market["Close"].iloc[-1]
 )
 
-a, b, c = st.columns(3)
+previous_close = (
+    float(market["Close"].iloc[-2])
+    if len(market) > 1
+    else np.nan
+)
+
+change = (
+    spot - previous_close
+    if np.isfinite(previous_close)
+    else np.nan
+)
+
+change_pct = (
+    change / previous_close * 100
+    if np.isfinite(previous_close)
+    and previous_close != 0
+    else np.nan
+)
+
+rsi = market["RSI"].iloc[-1]
+
+hv = market["HV20"].iloc[-1]
+
+sma20 = market["SMA20"].iloc[-1]
+
+sma50 = market["SMA50"].iloc[-1]
+
+st.caption(
+    "Latest available market bar: "
+    f"{market.index[-1]}"
+)
+
+a, b, c, d = st.columns(4)
 
 a.metric(
-    "NIFTY Spot",
-    f"₹{spot:,.2f}"
+    "NIFTY 50",
+    f"{spot:,.2f}",
+    (
+        f"{change:+,.2f} ({change_pct:+.2f}%)"
+        if np.isfinite(change_pct)
+        else None
+    )
 )
 
 b.metric(
-    "Option Contracts",
-    len(chain)
+    "RSI (14)",
+    (
+        f"{rsi:.2f}"
+        if np.isfinite(rsi)
+        else "N/A"
+    )
 )
 
 c.metric(
-    "ATM Strike",
-    f"{round(spot / 50) * 50:,.0f}"
+    "Historical Volatility",
+    (
+        f"{hv:.2f}%"
+        if np.isfinite(hv)
+        else "N/A"
+    )
+)
+
+d.metric(
+    "20-Period Moving Average",
+    (
+        f"{sma20:,.2f}"
+        if np.isfinite(sma20)
+        else "N/A"
+    )
 )
 
 
 # ============================================================
-# 16. OPEN INTEREST VALIDATION
+# 12. BUILD HYPOTHETICAL OPTION CHAIN
 # ============================================================
 
-complete_oi = (
-    chain["OI"].notna().all()
-    and (chain["OI"] >= 0).all()
-)
+try:
 
-if complete_oi:
+    chain = build_scenario_chain(
+        spot,
+        strike_window,
+        strike_step,
+        days_to_expiry,
+        assumed_iv,
+        risk_free_rate,
+        call_oi,
+        put_oi,
+        lot_size
+    )
 
-    net_gex = float(chain["GEX_CR"].sum())
+    chain = calculate_exposures(
+        chain,
+        spot
+    )
 
-    net_dex = float(chain["DEX_CR"].sum())
+    T = days_to_expiry / 365
 
     gamma_flip = calculate_gamma_flip(
         chain,
@@ -913,156 +834,219 @@ if complete_oi:
         risk_free_rate
     )
 
-    calls = chain[chain["TYPE"] == "CE"]
-    puts = chain[chain["TYPE"] == "PE"]
-
-    call_wall = (
-        float(
-            calls.loc[
-                calls["GEX_CR"].abs().idxmax(),
-                "STRIKE"
-            ]
-        )
-        if not calls.empty
-        else np.nan
+    net_gex = float(
+        chain["GEX_CR"].sum()
     )
 
-    put_wall = (
-        float(
-            puts.loc[
-                puts["GEX_CR"].abs().idxmax(),
-                "STRIKE"
-            ]
-        )
-        if not puts.empty
-        else np.nan
+    net_dex = float(
+        chain["DEX_CR"].sum()
     )
 
-    k1, k2, k3, k4 = st.columns(4)
+except Exception as error:
 
-    k1.metric(
-        "Net GEX",
-        f"₹{net_gex:,.2f} Cr"
+    st.error(
+        f"Options Scenario Error: {error}"
     )
 
-    k2.metric(
-        "Net DEX",
-        f"₹{net_dex:,.2f} Cr"
-    )
-
-    k3.metric(
-        "Call / Put Walls",
-        f"{call_wall:.0f} / {put_wall:.0f}"
-    )
-
-    k4.metric(
-        "Gamma Flip",
-        (
-            f"{gamma_flip:,.0f}"
-            if np.isfinite(gamma_flip)
-            else "N/A"
-        )
-    )
-
-else:
-
-    st.warning(
-        "InvestRight LTP data does not contain "
-        "complete open interest. "
-        "Dealer exposure estimates are unavailable."
-    )
+    st.stop()
 
 
 # ============================================================
-# 17. DASHBOARD TABS
+# 13. DASHBOARD TABS
 # ============================================================
 
-tab1, tab2, tab3 = st.tabs([
-    "Gamma Exposure",
-    "Option Chain & Greeks",
-    "Market Commentary"
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    "📈 NIFTY Dashboard",
+    "📊 Technical Analysis",
+    "🧮 Option Greeks",
+    "⚡ Gamma Exposure",
+    "🔄 Gamma Flip & Walls",
+    "📝 Market Commentary"
 ])
 
 
 # ============================================================
-# TAB 1: GAMMA EXPOSURE
+# TAB 1: NIFTY DASHBOARD
 # ============================================================
 
 with tab1:
 
     st.subheader(
-        "Dealer Gamma Exposure by Strike"
+        "NIFTY 50 Historical Price Chart"
     )
 
-    if complete_oi:
+    fig = go.Figure()
 
-        grouped = (
-            chain.groupby("STRIKE")["GEX_CR"]
-            .sum()
-            .sort_index()
+    fig.add_trace(
+        go.Candlestick(
+            x=market.index,
+            open=market["Open"],
+            high=market["High"],
+            low=market["Low"],
+            close=market["Close"],
+            name="NIFTY"
+        )
+    )
+
+    for col, colour in [
+        ("SMA20", "#38bdf8"),
+        ("SMA50", "#f59e0b"),
+        ("SMA200", "#a78bfa")
+    ]:
+
+        fig.add_trace(
+            go.Scatter(
+                x=market.index,
+                y=market[col],
+                name=col,
+                line=dict(
+                    color=colour
+                )
+            )
         )
 
-        fig, ax = plt.subplots(
-            figsize=(14, 6)
-        )
+    fig.update_layout(
+        template="plotly_dark",
+        height=600,
+        title="NIFTY 50 Price and Moving Averages",
+        xaxis_rangeslider_visible=False,
+        yaxis_title="Index Points"
+    )
 
-        colors = np.where(
-            grouped.values >= 0,
-            "#00E676",
-            "#FF5252"
-        )
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
 
-        ax.bar(
-            grouped.index,
-            grouped.values,
-            width=20,
-            color=colors
-        )
+    st.subheader(
+        "Historical Market Data"
+    )
 
-        ax.axvline(
-            spot,
-            color="#40C4FF",
-            linestyle="--",
-            label="NIFTY Spot"
-        )
-
-        ax.set_xlabel("Strike Price")
-
-        ax.set_ylabel(
-            "GEX (₹ Crores per 1% Move)"
-        )
-
-        ax.legend()
-
-        ax.grid(alpha=0.2)
-
-        st.pyplot(fig)
-
-        plt.close(fig)
-
-    else:
-
-        st.info(
-            "Gamma exposure requires genuine "
-            "open-interest data."
-        )
+    st.dataframe(
+        market.tail(100).sort_index(
+            ascending=False
+        ),
+        use_container_width=True
+    )
 
 
 # ============================================================
-# TAB 2: OPTION CHAIN
+# TAB 2: TECHNICAL ANALYSIS
 # ============================================================
 
 with tab2:
 
     st.subheader(
-        "Live NIFTY Option Chain"
+        "Technical Indicators"
+    )
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.08,
+        subplot_titles=(
+            "RSI",
+            "MACD",
+            "Historical Volatility"
+        )
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=market.index,
+            y=market["RSI"],
+            name="RSI"
+        ),
+        row=1,
+        col=1
+    )
+
+    fig.add_hline(
+        y=70,
+        line_dash="dot",
+        row=1,
+        col=1
+    )
+
+    fig.add_hline(
+        y=30,
+        line_dash="dot",
+        row=1,
+        col=1
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=market.index,
+            y=market["MACD"],
+            name="MACD"
+        ),
+        row=2,
+        col=1
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=market.index,
+            y=market["MACD_SIGNAL"],
+            name="Signal"
+        ),
+        row=2,
+        col=1
+    )
+
+    fig.add_trace(
+        go.Bar(
+            x=market.index,
+            y=market["MACD_HIST"],
+            name="MACD Histogram"
+        ),
+        row=2,
+        col=1
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=market.index,
+            y=market["HV20"],
+            name="Historical Volatility"
+        ),
+        row=3,
+        col=1
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        height=800
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+
+# ============================================================
+# TAB 3: OPTION GREEKS
+# ============================================================
+
+with tab3:
+
+    st.subheader(
+        "Black-Scholes Option Greeks"
+    )
+
+    st.info(
+        "These are theoretical option values "
+        "using the assumptions in the sidebar. "
+        "They are not live NSE option quotes."
     )
 
     columns = [
         "STRIKE",
         "TYPE",
         "LTP",
-        "OI",
         "IV",
         "DELTA",
         "GAMMA",
@@ -1078,81 +1062,297 @@ with tab2:
         hide_index=True
     )
 
+    st.caption(
+        "Vega is per 1 volatility-percentage-point "
+        "change. Theta and Charm are expressed "
+        "per calendar day."
+    )
+
 
 # ============================================================
-# TAB 3: MARKET COMMENTARY
+# TAB 4: GAMMA EXPOSURE
 # ============================================================
 
-with tab3:
+with tab4:
 
     st.subheader(
-        "NIFTY 50 Market Structure"
+        "Hypothetical Dealer Gamma Exposure"
+    )
+
+    st.warning(
+        "GEX and DEX are scenario calculations. "
+        "They use assumed open interest and "
+        "assumed dealer positions, not observed "
+        "market positioning."
+    )
+
+    a, b = st.columns(2)
+
+    a.metric(
+        "Scenario Net GEX",
+        f"{net_gex:,.2f} Cr"
+    )
+
+    b.metric(
+        "Scenario Net DEX",
+        f"{net_dex:,.2f} Cr"
+    )
+
+    grouped = (
+        chain.groupby("STRIKE")["GEX_CR"]
+        .sum()
+        .sort_index()
+    )
+
+    colours = np.where(
+        grouped.values >= 0,
+        "#00E676",
+        "#FF5252"
+    )
+
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Bar(
+            x=grouped.index,
+            y=grouped.values,
+            marker_color=colours,
+            name="Scenario GEX"
+        )
+    )
+
+    fig.add_vline(
+        x=spot,
+        line_dash="dash",
+        line_color="#38bdf8"
+    )
+
+    fig.update_layout(
+        template="plotly_dark",
+        title="Scenario Gamma Exposure by Strike",
+        xaxis_title="Strike",
+        yaxis_title="GEX (₹ Crores per 1% Move)",
+        height=550
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+
+# ============================================================
+# TAB 5: GAMMA FLIP AND WALLS
+# ============================================================
+
+with tab5:
+
+    st.subheader(
+        "Gamma Flip and Options Market Structure"
+    )
+
+    st.warning(
+        "The values below are hypothetical. "
+        "Actual Call Walls, Put Walls and dealer "
+        "Gamma Flip require genuine options "
+        "open interest and market data."
+    )
+
+    if np.isfinite(gamma_flip):
+
+        st.metric(
+            "Scenario Gamma Flip",
+            f"{gamma_flip:,.2f}"
+        )
+
+    else:
+
+        st.metric(
+            "Scenario Gamma Flip",
+            "Not found"
+        )
+
+    st.write(
+        "A gamma flip is a modelled underlying "
+        "price at which aggregate signed gamma "
+        "exposure changes sign."
     )
 
     st.write(
-        f"NIFTY Spot: ₹{spot:,.2f}"
+        "Under the current uniform-OI scenario, "
+        "the resulting exposure levels are "
+        "sensitive to the assumptions entered "
+        "in the sidebar."
+    )
+
+    st.info(
+        "Live Call Wall and Put Wall detection "
+        "is paused until an authorised "
+        "NIFTY options-data source is available."
+    )
+
+
+# ============================================================
+# TAB 6: MARKET COMMENTARY
+# ============================================================
+
+with tab6:
+
+    st.subheader(
+        "NIFTY 50 Quantitative Market Commentary"
     )
 
     st.write(
-        f"Selected Expiry: {expiry:%d %B %Y}"
+        f"Latest available NIFTY 50 close: "
+        f"{spot:,.2f}"
     )
 
-    if complete_oi:
+    if np.isfinite(change_pct):
 
-        if net_gex > 0:
+        st.write(
+            f"Change from previous available bar: "
+            f"{change_pct:+.2f}%."
+        )
 
-            st.info(
-                "The illustrative dealer-positioning "
-                "model indicates positive gamma exposure."
-            )
+    # RSI commentary
 
-        elif net_gex < 0:
+    if np.isfinite(rsi):
+
+        if rsi > 70:
 
             st.warning(
-                "The illustrative dealer-positioning "
-                "model indicates negative gamma exposure."
+                "RSI is above 70, indicating "
+                "strong recent upward momentum "
+                "and a conventionally overbought "
+                "reading."
+            )
+
+        elif rsi < 30:
+
+            st.info(
+                "RSI is below 30, indicating "
+                "weak recent momentum and a "
+                "conventionally oversold reading."
             )
 
         else:
 
             st.info(
-                "Estimated net gamma exposure "
-                "is approximately neutral."
+                "RSI is between 30 and 70."
             )
 
-        st.write(
-            f"Call Gamma Concentration: "
-            f"{call_wall:,.0f}"
-        )
+    # Moving average commentary
+
+    if (
+        np.isfinite(sma20)
+        and np.isfinite(sma50)
+    ):
+
+        if spot > sma20 and spot > sma50:
+
+            st.success(
+                "NIFTY is trading above both "
+                "the 20-period and 50-period "
+                "moving averages."
+            )
+
+        elif spot < sma20 and spot < sma50:
+
+            st.warning(
+                "NIFTY is trading below both "
+                "the 20-period and 50-period "
+                "moving averages."
+            )
+
+        else:
+
+            st.info(
+                "NIFTY is trading between its "
+                "20-period and 50-period "
+                "moving averages."
+            )
+
+    # MACD commentary
+
+    macd = market["MACD"].iloc[-1]
+
+    signal = market["MACD_SIGNAL"].iloc[-1]
+
+    if macd > signal:
 
         st.write(
-            f"Put Gamma Concentration: "
-            f"{put_wall:,.0f}"
+            "MACD is above its signal line."
         )
 
     else:
 
-        st.info(
-            "Dealer positioning cannot be estimated "
-            "without open-interest data."
+        st.write(
+            "MACD is below its signal line."
         )
 
+    # Volatility commentary
+
+    if np.isfinite(hv):
+
+        st.write(
+            f"Annualised historical volatility "
+            f"over the last 20 bars is "
+            f"{hv:.2f}%."
+        )
+
+    st.divider()
+
+    st.subheader(
+        "Options Research Notes"
+    )
+
+    st.write(
+        "The Black-Scholes model provides "
+        "theoretical option values and Greeks "
+        "under the selected assumptions."
+    )
+
+    st.write(
+        "Gamma Exposure, Delta Exposure, "
+        "Vanna, Charm and Gamma Flip can be "
+        "examined as scenario sensitivities."
+    )
+
     st.warning(
-        "Dealer exposure calculations use hypothetical "
-        "positioning assumptions. Actual dealer "
-        "inventories are not observable."
+        "These indicators do not establish "
+        "actual dealer inventories, directional "
+        "forecasts or trading recommendations."
     )
 
 
 # ============================================================
-# END
+# 14. DOWNLOAD DATA
 # ============================================================
 
 st.divider()
 
+st.download_button(
+    "⬇️ Download NIFTY Historical Data",
+    data=market.to_csv().encode("utf-8"),
+    file_name="nifty50_historical_data.csv",
+    mime="text/csv"
+)
+
+st.download_button(
+    "⬇️ Download Hypothetical Option Scenario",
+    data=chain.to_csv(index=False).encode("utf-8"),
+    file_name="nifty50_hypothetical_options.csv",
+    mime="text/csv"
+)
+
+
+# ============================================================
+# 15. FOOTER
+# ============================================================
+
 st.caption(
-    "NIFTY 50 Trading Engine | "
-    "HDFC InvestRight API | "
-    "Quantitative Research Prototype | "
+    "NIFTY 50 Quantitative Trading Engine | "
+    "Yahoo Finance via yfinance | "
+    "Research Prototype | "
     "Not Investment Advice"
 )
