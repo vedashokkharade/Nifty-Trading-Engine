@@ -641,4 +641,4 @@ def calculate_greeks(
 
     greek_rows = []
 
-    for _, row in
+    for _, row in valid.iterrows():
