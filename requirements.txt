@@ -3,6 +3,5 @@ pandas
 numpy
 yfinance
 matplotlib
-seaborn
 scipy
-requests
+scikit-learn
