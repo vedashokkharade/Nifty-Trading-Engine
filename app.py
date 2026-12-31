@@ -3,23 +3,12 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import matplotlib.pyplot as plt
+import seaborn as sns
 
 from scipy.stats import norm
-from sklearn.base import clone
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import RobustScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import (
-    RandomForestClassifier,
-    GradientBoostingClassifier
-)
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    roc_auc_score,
-    brier_score_loss
-)
-from sklearn.model_selection import TimeSeriesSplit
+from scipy.optimize import brentq
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 
 # ============================================================
@@ -27,375 +16,162 @@ from sklearn.model_selection import TimeSeriesSplit
 # ============================================================
 
 st.set_page_config(
-    page_title="Quantitative Market Intelligence Engine",
+    page_title="NIFTY 50 Trading Engine",
     page_icon="📈",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
-st.title("📈 Quantitative Market Intelligence Engine")
+plt.style.use("dark_background")
 
-st.caption(
-    "Research Prototype | NIFTY 50 & NSE Equities | "
-    "Machine Learning & Options Analytics"
+IST = ZoneInfo("Asia/Kolkata")
+CRORE = 1e7
+DEFAULT_RATE = 0.065
+
+
+# ============================================================
+# 2. CUSTOM DASHBOARD STYLE
+# ============================================================
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #0e1117;
+        color: #f0f2f6;
+    }
+
+    [data-testid="stSidebar"] {
+        background-color: #171717;
+    }
+
+    [data-testid="stMetric"] {
+        background-color: #171b24;
+        border: 1px solid #303642;
+        border-radius: 10px;
+        padding: 12px;
+    }
+
+    [data-testid="stMetricValue"] {
+        font-size: 1.6rem;
+    }
+
+    div[data-testid="stTabs"] button {
+        font-weight: 600;
+    }
+
+    h1, h2, h3 {
+        color: #f0f2f6;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
 
 # ============================================================
-# 2. MARKET DATA
+# 3. MARKET DATA
 # ============================================================
+
+@st.cache_data(ttl=60)
+def fetch_nifty_spot():
+
+    try:
+        data = yf.download(
+            "^NSEI",
+            period="5d",
+            interval="1m",
+            progress=False,
+            auto_adjust=True
+        )
+
+        if data.empty:
+            return None
+
+        close = data["Close"]
+
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+
+        value = float(close.dropna().iloc[-1])
+
+        if np.isfinite(value) and value > 0:
+            return value
+
+    except Exception:
+        pass
+
+    return None
+
 
 @st.cache_data(ttl=3600)
-def download_market_data(ticker, period):
+def fetch_historical_nifty():
 
-    df = yf.download(
-        ticker,
-        period=period,
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        multi_level_index=False
-    )
+    try:
+        data = yf.download(
+            "^NSEI",
+            period="5y",
+            interval="1d",
+            auto_adjust=True,
+            progress=False
+        )
 
-    if df.empty:
+        if data.empty:
+            return pd.DataFrame()
+
+        close = data["Close"]
+
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+
+        return pd.DataFrame({
+            "DATE": close.index,
+            "CLOSE": close.values
+        }).dropna()
+
+    except Exception:
         return pd.DataFrame()
 
-    df.columns = [str(c).lower() for c in df.columns]
-
-    df = df.sort_index()
-
-    df = df.dropna(
-        subset=["open", "high", "low", "close"]
-    )
-
-    return df.copy()
-
 
 # ============================================================
-# 3. FEATURE ENGINEERING
+# 4. BLACK-SCHOLES-MERTON ENGINE
 # ============================================================
 
-def create_features(df):
-
-    data = df.copy()
-
-    data["log_ret"] = np.log(data["close"]).diff()
-
-    data["o2c"] = (
-        data["close"] / data["open"] - 1
-    )
-
-    data["h2l"] = (
-        (data["high"] - data["low"]) / data["close"]
-    )
-
-    for lag in [1, 2, 3, 5, 10]:
-
-        data[f"ret_lag_{lag}"] = (
-            data["log_ret"].shift(lag)
-        )
-
-    for period in [10, 30, 60]:
-
-        data[f"sma_{period}_ratio"] = (
-            data["close"]
-            / data["close"].rolling(period).mean()
-            - 1
-        )
-
-    for period in [10, 30]:
-
-        data[f"vol_{period}"] = (
-            data["log_ret"]
-            .rolling(period)
-            .std()
-            * np.sqrt(252)
-        )
-
-    delta = data["close"].diff()
-
-    gains = delta.clip(lower=0).rolling(14).mean()
-
-    losses = (
-        -delta.clip(upper=0)
-    ).rolling(14).mean()
-
-    rs = gains / losses.replace(0, np.nan)
-
-    data["rsi_14"] = 100 - 100 / (1 + rs)
-
-    if (
-        "volume" in data.columns
-        and data["volume"].sum() > 0
-    ):
-
-        data["volume_change_5"] = (
-            data["volume"]
-            .pct_change(5)
-            .replace([np.inf, -np.inf], np.nan)
-        )
-
-    return data.replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
-
-
-# ============================================================
-# 4. MACHINE LEARNING MODELS
-# ============================================================
-
-def get_models():
-
-    return {
-
-        "Logistic Regression": Pipeline([
-
-            ("scaler", RobustScaler()),
-
-            ("model", LogisticRegression(
-                max_iter=1500,
-                class_weight="balanced",
-                random_state=42
-            ))
-
-        ]),
-
-        "Random Forest": Pipeline([
-
-            ("scaler", RobustScaler()),
-
-            ("model", RandomForestClassifier(
-                n_estimators=150,
-                max_depth=5,
-                min_samples_leaf=5,
-                class_weight="balanced",
-                random_state=42,
-                n_jobs=-1
-            ))
-
-        ]),
-
-        "Gradient Boosting": Pipeline([
-
-            ("scaler", RobustScaler()),
-
-            ("model", GradientBoostingClassifier(
-                n_estimators=100,
-                max_depth=2,
-                learning_rate=0.05,
-                random_state=42
-            ))
-
-        ])
-
-    }
-
-
-# ============================================================
-# 5. WALK-FORWARD VALIDATION
-# ============================================================
-
-def train_evaluate(
-    data,
-    feature_cols,
-    target_col,
-    horizon
-):
-
-    dataset = data.dropna(
-        subset=feature_cols + [target_col]
-    ).copy()
-
-    if len(dataset) < 300:
-
-        raise ValueError(
-            "At least 300 valid observations are required."
-        )
-
-    holdout_size = max(
-        60,
-        int(len(dataset) * 0.20)
-    )
-
-    train = dataset.iloc[:-holdout_size]
-
-    test = dataset.iloc[-holdout_size:]
-
-    if len(train) < 200:
-
-        raise ValueError(
-            "Insufficient training observations."
-        )
-
-    tscv = TimeSeriesSplit(
-        n_splits=4,
-        gap=horizon
-    )
-
-    model_scores = []
-
-    for name, pipeline in get_models().items():
-
-        fold_scores = []
-
-        for train_idx, val_idx in tscv.split(train):
-
-            X_train = train[feature_cols].iloc[train_idx]
-
-            y_train = train[target_col].iloc[train_idx]
-
-            X_val = train[feature_cols].iloc[val_idx]
-
-            y_val = train[target_col].iloc[val_idx]
-
-            if y_train.nunique() < 2:
-                continue
-
-            model = clone(pipeline)
-
-            model.fit(X_train, y_train.astype(int))
-
-            predictions = model.predict(X_val)
-
-            fold_scores.append(
-                f1_score(
-                    y_val,
-                    predictions,
-                    zero_division=0
-                )
-            )
-
-        mean_score = (
-            float(np.mean(fold_scores))
-            if fold_scores
-            else -1
-        )
-
-        model_scores.append({
-            "Model": name,
-            "CV F1": mean_score
-        })
-
-    scores_df = pd.DataFrame(model_scores)
-
-    best_model_name = (
-        scores_df
-        .sort_values("CV F1", ascending=False)
-        .iloc[0]["Model"]
-    )
-
-    selected_model = clone(
-        get_models()[best_model_name]
-    )
-
-    # Purge training observations whose labels overlap
-    # the beginning of the holdout period.
-
-    fit_train = train.iloc[:-horizon]
-
-    selected_model.fit(
-        fit_train[feature_cols],
-        fit_train[target_col].astype(int)
-    )
-
-    probabilities = selected_model.predict_proba(
-        test[feature_cols]
-    )[:, 1]
-
-    predictions = (
-        probabilities >= 0.50
-    ).astype(int)
-
-    actual = test[target_col].astype(int).values
-
-    report = {
-
-        "Selected Model": best_model_name,
-
-        "Accuracy": accuracy_score(
-            actual,
-            predictions
-        ),
-
-        "F1 Score": f1_score(
-            actual,
-            predictions,
-            zero_division=0
-        ),
-
-        "Brier Score": brier_score_loss(
-            actual,
-            probabilities
-        ),
-
-        "ROC-AUC": (
-            roc_auc_score(actual, probabilities)
-            if len(np.unique(actual)) > 1
-            else np.nan
-        )
-
-    }
-
-    # Refit using all labelled observations.
-    # Latest unlabelled observations are retained
-    # separately for current inference.
-
-    final_model = clone(
-        get_models()[best_model_name]
-    )
-
-    final_model.fit(
-        dataset[feature_cols],
-        dataset[target_col].astype(int)
-    )
-
-    latest_features = (
-        data.dropna(subset=feature_cols)
-        .iloc[[-1]]
-    )
-
-    latest_probability = float(
-        final_model.predict_proba(
-            latest_features[feature_cols]
-        )[0, 1]
-    )
-
-    prediction_df = pd.DataFrame({
-
-        "Probability": probabilities,
-
-        "Actual": actual,
-
-        "Predicted": predictions
-
-    }, index=test.index)
-
-    return (
-        report,
-        prediction_df,
-        latest_probability,
-        scores_df
-    )
-
-
-# ============================================================
-# 6. BLACK-SCHOLES-MERTON GREEKS
-# ============================================================
-
-def bsm_greeks(
+def bsm_full_metrics(
     S,
     K,
     T,
     sigma,
-    r,
-    option_type
+    option_type="CE",
+    r=DEFAULT_RATE
 ):
 
-    if min(S, K, T, sigma) <= 0:
+    option_type = option_type.upper()
 
-        raise ValueError(
-            "Spot, strike, maturity and volatility "
-            "must be positive."
+    if S <= 0 or K <= 0:
+        raise ValueError("Spot and strike must be positive.")
+
+    if T <= 0 or sigma <= 0:
+
+        intrinsic = (
+            max(S - K, 0)
+            if option_type == "CE"
+            else max(K - S, 0)
+        )
+
+        if option_type == "CE":
+            delta = float(S > K)
+        else:
+            delta = -float(S < K)
+
+        return (
+            intrinsic,
+            delta,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
         )
 
     sqrt_T = np.sqrt(T)
@@ -407,28 +183,13 @@ def bsm_greeks(
 
     d2 = d1 - sigma * sqrt_T
 
-    pdf_d1 = norm.pdf(d1)
+    pdf = norm.pdf(d1)
 
-    if option_type == "CALL":
+    gamma = pdf / (S * sigma * sqrt_T)
 
-        delta = norm.cdf(d1)
+    vega = S * pdf * sqrt_T / 100
 
-    else:
-
-        delta = norm.cdf(d1) - 1
-
-    gamma = (
-        pdf_d1
-        / (S * sigma * sqrt_T)
-    )
-
-    vega = (
-        S * pdf_d1 * sqrt_T / 100
-    )
-
-    vanna = (
-        -pdf_d1 * d2 / sigma
-    )
+    vanna = -pdf * d2 / sigma
 
     dd1_dT = (
         (r + sigma**2 / 2)
@@ -438,28 +199,238 @@ def bsm_greeks(
         / (2 * sigma * T**1.5)
     )
 
-    charm = -pdf_d1 * dd1_dT
+    charm_calendar = -pdf * dd1_dT
 
-    return {
+    if option_type == "CE":
 
-        "delta": delta,
+        price = (
+            S * norm.cdf(d1)
+            -
+            K * np.exp(-r * T) * norm.cdf(d2)
+        )
 
-        "gamma": gamma,
+        delta = norm.cdf(d1)
 
-        "vega": vega,
+        theta_annual = (
+            -S * pdf * sigma / (2 * sqrt_T)
+            -
+            r * K * np.exp(-r * T) * norm.cdf(d2)
+        )
 
-        "vanna": vanna,
+    else:
 
-        "charm": charm
+        price = (
+            K * np.exp(-r * T) * norm.cdf(-d2)
+            -
+            S * norm.cdf(-d1)
+        )
 
-    }
+        delta = norm.cdf(d1) - 1
+
+        theta_annual = (
+            -S * pdf * sigma / (2 * sqrt_T)
+            +
+            r * K * np.exp(-r * T) * norm.cdf(-d2)
+        )
+
+    theta_daily = theta_annual / 365
+
+    charm_daily = charm_calendar / 365
+
+    return (
+        price,
+        delta,
+        gamma,
+        vega,
+        theta_daily,
+        vanna,
+        charm_daily
+    )
+
+
+def bsm_price(
+    S,
+    K,
+    T,
+    sigma,
+    option_type,
+    r
+):
+
+    return bsm_full_metrics(
+        S, K, T, sigma, option_type, r
+    )[0]
 
 
 # ============================================================
-# 7. DEALER EXPOSURE MODEL
+# 5. OPTION CHAIN PROCESSING
 # ============================================================
 
-def calculate_dealer_exposure(
+def load_option_chain(uploaded_file):
+
+    uploaded_file.seek(0)
+
+    df = pd.read_csv(uploaded_file)
+
+    df.columns = [
+        str(c).strip().upper()
+        for c in df.columns
+    ]
+
+    required = [
+        "STRIKE",
+        "CALL_OI",
+        "PUT_OI",
+        "CALL_IV",
+        "PUT_IV"
+    ]
+
+    missing = [
+        c for c in required
+        if c not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            "Missing columns: " + ", ".join(missing)
+        )
+
+    optional = [
+        "CALL_LTP",
+        "PUT_LTP",
+        "CALL_CHG_OI",
+        "PUT_CHG_OI"
+    ]
+
+    for col in required + [
+        c for c in optional
+        if c in df.columns
+    ]:
+
+        df[col] = pd.to_numeric(
+            df[col].astype(str).str.replace(
+                ",", "", regex=False
+            ),
+            errors="coerce"
+        )
+
+    df = df.dropna(subset=required)
+
+    df = df[
+        (df["STRIKE"] > 0)
+        & (df["CALL_OI"] >= 0)
+        & (df["PUT_OI"] >= 0)
+        & (df["CALL_IV"] > 0)
+        & (df["PUT_IV"] > 0)
+    ].copy()
+
+    if df.empty:
+        raise ValueError("No valid option-chain rows.")
+
+    if df["STRIKE"].duplicated().any():
+        raise ValueError(
+            "Duplicate strikes detected. "
+            "Upload one expiry at a time."
+        )
+
+    for col in optional:
+
+        if col not in df.columns:
+            df[col] = 0.0
+
+    return df.sort_values("STRIKE").reset_index(drop=True)
+
+
+# ============================================================
+# 6. SYNTHETIC DEMONSTRATION CHAIN
+# ============================================================
+
+def generate_demo_chain(spot, T, r):
+
+    rng = np.random.default_rng(42)
+
+    atm = round(spot / 50) * 50
+
+    strikes = np.arange(
+        atm - 1000,
+        atm + 1050,
+        50
+    )
+
+    n = len(strikes)
+
+    call_oi = np.where(
+        strikes >= atm,
+        rng.integers(40000, 180000, n),
+        rng.integers(5000, 35000, n)
+    )
+
+    put_oi = np.where(
+        strikes <= atm,
+        rng.integers(40000, 190000, n),
+        rng.integers(5000, 35000, n)
+    )
+
+    m = (strikes - spot) / spot
+
+    call_iv = np.clip(
+        14.5 - 25 * m + 80 * m**2,
+        9,
+        45
+    )
+
+    put_iv = np.clip(
+        14.8 - 30 * m + 90 * m**2,
+        9,
+        48
+    )
+
+    call_ltp = [
+        bsm_price(
+            spot, k, T, iv / 100, "CE", r
+        )
+        for k, iv in zip(strikes, call_iv)
+    ]
+
+    put_ltp = [
+        bsm_price(
+            spot, k, T, iv / 100, "PE", r
+        )
+        for k, iv in zip(strikes, put_iv)
+    ]
+
+    return pd.DataFrame({
+
+        "STRIKE": strikes,
+
+        "CALL_OI": call_oi,
+
+        "PUT_OI": put_oi,
+
+        "CALL_CHG_OI": rng.integers(
+            -15000, 35000, n
+        ),
+
+        "PUT_CHG_OI": rng.integers(
+            -15000, 35000, n
+        ),
+
+        "CALL_IV": call_iv,
+
+        "PUT_IV": put_iv,
+
+        "CALL_LTP": call_ltp,
+
+        "PUT_LTP": put_ltp
+
+    })
+
+
+# ============================================================
+# 7. DEALER EXPOSURE CALCULATIONS
+# ============================================================
+
+def calculate_exposures(
     chain,
     spot,
     T,
@@ -467,100 +438,104 @@ def calculate_dealer_exposure(
     lot_size
 ):
 
-    result = chain.copy()
-
-    # Assumed dealer positions:
-    # Long calls, short puts.
-    # These are not observed institutional inventories.
+    df = chain.copy()
 
     for side, sign in [
         ("CALL", 1),
         ("PUT", -1)
     ]:
 
-        greek_values = []
+        metrics = []
 
-        for _, row in result.iterrows():
+        for _, row in df.iterrows():
 
-            metrics = bsm_greeks(
+            result = bsm_full_metrics(
                 spot,
                 float(row["STRIKE"]),
                 T,
                 float(row[f"{side}_IV"]) / 100,
-                r,
-                side
+                "CE" if side == "CALL" else "PE",
+                r
             )
 
-            greek_values.append(metrics)
+            metrics.append(result)
 
-        result[f"{side}_DELTA"] = [
-            x["delta"] for x in greek_values
+        df[f"{side}_DELTA"] = [
+            x[1] for x in metrics
         ]
 
-        result[f"{side}_GAMMA"] = [
-            x["gamma"] for x in greek_values
+        df[f"{side}_GAMMA"] = [
+            x[2] for x in metrics
         ]
 
-        result[f"{side}_VANNA"] = [
-            x["vanna"] for x in greek_values
+        df[f"{side}_VEGA"] = [
+            x[3] for x in metrics
         ]
 
-        result[f"{side}_CHARM"] = [
-            x["charm"] for x in greek_values
+        df[f"{side}_THETA"] = [
+            x[4] for x in metrics
         ]
 
-        result[f"{side}_GEX"] = (
+        df[f"{side}_VANNA"] = [
+            x[5] for x in metrics
+        ]
+
+        df[f"{side}_CHARM"] = [
+            x[6] for x in metrics
+        ]
+
+        df[f"{side}_GEX_CR"] = (
             sign
-            * result[f"{side}_OI"]
-            * result[f"{side}_GAMMA"]
-            * lot_size
+            * df[f"{side}_OI"]
+            * df[f"{side}_GAMMA"]
             * spot**2
             * 0.01
-            / 1e7
-        )
-
-        result[f"{side}_DEX"] = (
-            sign
-            * result[f"{side}_OI"]
-            * result[f"{side}_DELTA"]
             * lot_size
-            * spot
-            / 1e7
+            / CRORE
         )
 
-    result["NET_GEX"] = (
-        result["CALL_GEX"]
-        + result["PUT_GEX"]
+        df[f"{side}_DEX_CR"] = (
+            sign
+            * df[f"{side}_OI"]
+            * df[f"{side}_DELTA"]
+            * spot
+            * lot_size
+            / CRORE
+        )
+
+    df["NET_GEX_CR"] = (
+        df["CALL_GEX_CR"]
+        + df["PUT_GEX_CR"]
     )
 
-    result["NET_DEX"] = (
-        result["CALL_DEX"]
-        + result["PUT_DEX"]
+    df["NET_DEX_CR"] = (
+        df["CALL_DEX_CR"]
+        + df["PUT_DEX_CR"]
     )
 
-    return result
+    return df
 
 
 # ============================================================
-# 8. VANNA AND CHARM HEDGE SCENARIOS
+# 8. VANNA AND CHARM HEDGE ADJUSTMENTS
 # ============================================================
 
-def hedge_scenario(
+def calculate_hedge_adjustment(
     chain,
     spot,
     T,
     r,
     lot_size,
     iv_change_pp=0,
-    days_elapsed=0
+    elapsed_days=0
 ):
 
-    remaining_T = max(
-        T - days_elapsed / 365.25,
+    new_T = max(
+        T - elapsed_days / 365.25,
         1e-8
     )
 
-    total_delta_change = 0
+    hedge_change = 0.0
 
     for _, row in chain.iterrows():
 
@@ -569,694 +544,1274 @@ def hedge_scenario(
             ("PUT", -1)
         ]:
 
-            initial_iv = (
+            old_iv = (
                 float(row[f"{side}_IV"]) / 100
             )
 
-            shocked_iv = max(
+            new_iv = max(
                 0.0001,
-                initial_iv + iv_change_pp / 100
+                old_iv + iv_change_pp / 100
             )
 
-            old_delta = bsm_greeks(
+            option_type = (
+                "CE" if side == "CALL" else "PE"
+            )
+
+            old_delta = bsm_full_metrics(
                 spot,
-                float(row["STRIKE"]),
+                row["STRIKE"],
                 T,
-                initial_iv,
-                r,
-                side
-            )["delta"]
+                old_iv,
+                option_type,
+                r
+            )[1]
 
-            new_delta = bsm_greeks(
+            new_delta = bsm_full_metrics(
                 spot,
-                float(row["STRIKE"]),
-                remaining_T,
-                shocked_iv,
-                r,
-                side
-            )["delta"]
+                row["STRIKE"],
+                new_T,
+                new_iv,
+                option_type,
+                r
+            )[1]
 
-            delta_change = (
+            option_delta_change = (
                 sign
-                * float(row[f"{side}_OI"])
+                * row[f"{side}_OI"]
                 * lot_size
                 * (new_delta - old_delta)
             )
 
-            total_delta_change += delta_change
+            hedge_change -= option_delta_change
 
-    # Opposite of the assumed dealer option-book
-    # delta change, expressed as hedge notional.
-
-    hedge_adjustment = (
-        -total_delta_change
-        * spot
-        / 1e7
-    )
-
-    return hedge_adjustment
+    return hedge_change * spot / CRORE
 
 
 # ============================================================
-# 9. SIDEBAR
+# 9. AGGREGATE GAMMA FLIP
 # ============================================================
 
-with st.sidebar:
+def calculate_gamma_flip(
+    chain,
+    spot,
+    T,
+    r,
+    lot_size
+):
 
-    st.header("Engine Controls")
-
-    market_type = st.radio(
-        "Select Market",
-        [
-            "NIFTY 50",
-            "Individual NSE Stock"
-        ]
+    test_spots = np.linspace(
+        spot * 0.85,
+        spot * 1.15,
+        121
     )
 
-    if market_type == "NIFTY 50":
+    def total_gex(test_spot):
 
-        ticker = "^NSEI"
+        result = calculate_exposures(
+            chain,
+            test_spot,
+            T,
+            r,
+            lot_size
+        )
 
-    else:
+        return result["NET_GEX_CR"].sum()
 
-        ticker = st.text_input(
-            "Enter NSE Ticker",
-            value="LICI.NS"
-        ).strip().upper()
-
-    period = st.selectbox(
-        "Historical Data",
-        ["5y", "10y", "max"],
-        index=1
-    )
-
-    horizon = st.selectbox(
-        "Prediction Horizon",
-        [1, 5],
-        index=0
-    )
-
-    probability_threshold = st.slider(
-        "Probability Threshold",
-        min_value=0.50,
-        max_value=0.90,
-        value=0.60,
-        step=0.01
-    )
-
-    st.caption(
-        "Predictions are statistical estimates, "
-        "not guaranteed trading outcomes."
-    )
-
-
-# ============================================================
-# 10. LOAD DATA
-# ============================================================
-
-try:
-
-    raw_data = download_market_data(
-        ticker,
-        period
-    )
-
-except Exception as error:
-
-    st.error(
-        f"Market data retrieval failed: {error}"
-    )
-
-    st.stop()
-
-
-if raw_data.empty:
-
-    st.error(
-        "No market data available. Check the ticker."
-    )
-
-    st.stop()
-
-
-data = create_features(raw_data)
-
-feature_cols = [
-
-    col for col in data.columns
-
-    if col not in [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume"
+    values = [
+        total_gex(s)
+        for s in test_spots
     ]
 
-]
+    roots = []
+
+    for i in range(len(test_spots) - 1):
+
+        if values[i] * values[i + 1] < 0:
+
+            root = brentq(
+                total_gex,
+                test_spots[i],
+                test_spots[i + 1]
+            )
+
+            roots.append(root)
+
+    if not roots:
+        return np.nan
+
+    return min(
+        roots,
+        key=lambda x: abs(x - spot)
+    )
 
 
 # ============================================================
-# 11. RETURN PREDICTION TARGET
+# 10. SIDEBAR CONTROLS
 # ============================================================
 
-data["future_return"] = np.log(
-    data["close"].shift(-horizon)
-    / data["close"]
+st.sidebar.header("⚙️ Engine Controls")
+
+uploaded_file = st.sidebar.file_uploader(
+    "Upload Cleaned NSE Option Chain CSV",
+    type=["csv"]
 )
 
-data["direction_target"] = np.where(
-    data["future_return"].notna(),
-    (data["future_return"] > 0).astype(float),
-    np.nan
+demo_mode = st.sidebar.checkbox(
+    "Use Synthetic Demonstration Chain",
+    value=False
+)
+
+market_spot = fetch_nifty_spot()
+
+if market_spot is None:
+
+    st.sidebar.warning(
+        "Yahoo Finance spot unavailable. "
+        "Enter and verify the underlying spot manually."
+    )
+
+spot = st.sidebar.number_input(
+    "NIFTY Spot",
+    min_value=1.0,
+    value=float(
+        market_spot
+        if market_spot is not None
+        else 25250.0
+    ),
+    step=10.0
+)
+
+strike_window = st.sidebar.slider(
+    "Strike Window (± Points)",
+    500,
+    2000,
+    1000,
+    step=100
+)
+
+risk_free_rate = st.sidebar.number_input(
+    "Risk-Free Rate (%)",
+    value=6.5,
+    step=0.1
+) / 100
+
+lot_size = st.sidebar.number_input(
+    "Contract Lot Size",
+    min_value=1,
+    value=65,
+    step=1
+)
+
+days_to_expiry = st.sidebar.number_input(
+    "Calendar Days to Expiry",
+    min_value=0.01,
+    value=3.0,
+    step=0.5
+)
+
+T = days_to_expiry / 365.25
+
+
+# ============================================================
+# 11. LOAD OPTION CHAIN
+# ============================================================
+
+if uploaded_file is not None:
+
+    try:
+
+        chain = load_option_chain(
+            uploaded_file
+        )
+
+        data_source = "Uploaded NSE Option Chain"
+
+    except Exception as error:
+
+        st.error(str(error))
+        st.stop()
+
+elif demo_mode:
+
+    chain = generate_demo_chain(
+        spot,
+        T,
+        risk_free_rate
+    )
+
+    data_source = "SYNTHETIC DEMONSTRATION DATA"
+
+else:
+
+    st.info(
+        "Upload a cleaned option-chain CSV or "
+        "enable synthetic demonstration mode."
+    )
+
+    st.stop()
+
+
+# ============================================================
+# 12. CALCULATE METRICS
+# ============================================================
+
+chain = calculate_exposures(
+    chain,
+    spot,
+    T,
+    risk_free_rate,
+    lot_size
+)
+
+net_gex = float(
+    chain["NET_GEX_CR"].sum()
+)
+
+net_dex = float(
+    chain["NET_DEX_CR"].sum()
+)
+
+pcr = (
+    chain["PUT_OI"].sum()
+    / max(chain["CALL_OI"].sum(), 1)
+)
+
+atm_index = (
+    chain["STRIKE"] - spot
+).abs().idxmin()
+
+atm_row = chain.loc[atm_index]
+
+atm_strike = float(
+    atm_row["STRIKE"]
+)
+
+atm_iv = (
+    atm_row["CALL_IV"]
+    + atm_row["PUT_IV"]
+) / 2
+
+call_wall = float(
+    chain.loc[
+        chain["CALL_GEX_CR"].abs().idxmax(),
+        "STRIKE"
+    ]
+)
+
+put_wall = float(
+    chain.loc[
+        chain["PUT_GEX_CR"].abs().idxmax(),
+        "STRIKE"
+    ]
+)
+
+gamma_flip = calculate_gamma_flip(
+    chain,
+    spot,
+    T,
+    risk_free_rate,
+    lot_size
+)
+
+vanna_flow = calculate_hedge_adjustment(
+    chain,
+    spot,
+    T,
+    risk_free_rate,
+    lot_size,
+    iv_change_pp=-1
+)
+
+charm_flow = calculate_hedge_adjustment(
+    chain,
+    spot,
+    T,
+    risk_free_rate,
+    lot_size,
+    elapsed_days=min(
+        1,
+        days_to_expiry * 0.99
+    )
 )
 
 
 # ============================================================
-# 12. DASHBOARD TABS
+# 13. MAIN DASHBOARD
 # ============================================================
 
-tab1, tab2, tab3, tab4 = st.tabs([
+st.title("📈 NIFTY 50 Trading Engine")
 
-    "📊 ML Return Predictions",
+st.caption(
+    f"Data Source: {data_source} | "
+    f"Spot: ₹{spot:,.2f} | "
+    f"DTE: {days_to_expiry:.2f} | "
+    f"Updated: {datetime.now(IST):%H:%M:%S} IST"
+)
 
-    "🌪️ Volatility Regime",
+if demo_mode and uploaded_file is None:
 
-    "📈 Dealer Exposure",
+    st.error(
+        "DEMONSTRATION MODE: Open interest, "
+        "implied volatility and option prices are "
+        "synthetic. Results are not current "
+        "market observations."
+    )
 
-    "🧠 Market Commentary"
+st.warning(
+    "Dealer exposures assume long-call and short-put "
+    "dealer positions. Actual dealer inventories "
+    "are not observable from open interest alone."
+)
+
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+
+c1.metric(
+    "NIFTY Spot",
+    f"₹{spot:,.2f}",
+    f"ATM: {atm_strike:.0f}"
+)
+
+c2.metric(
+    "Net Dealer GEX",
+    f"₹{net_gex:,.2f} Cr",
+    "Positive Gamma"
+    if net_gex > 0
+    else "Negative Gamma"
+)
+
+c3.metric(
+    "Dealer DEX",
+    f"₹{net_dex:,.2f} Cr",
+    f"PCR: {pcr:.2f}"
+)
+
+c4.metric(
+    "Vanna: IV -1pp",
+    f"₹{vanna_flow:+,.2f} Cr",
+    "Hedge Adjustment"
+)
+
+c5.metric(
+    "Charm: 1D",
+    f"₹{charm_flow:+,.2f} Cr",
+    "Hedge Adjustment"
+)
+
+c6.metric(
+    "Call / Put Walls",
+    f"{call_wall:.0f} / {put_wall:.0f}",
+    (
+        f"Flip: {gamma_flip:.0f}"
+        if np.isfinite(gamma_flip)
+        else "Flip: N/A"
+    )
+)
+
+st.divider()
+
+
+# ============================================================
+# 14. DASHBOARD TABS
+# ============================================================
+
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+
+    "Dealer Gamma Exposure (GEX)",
+
+    "Theta Erosion & Expiry Simulator",
+
+    "Theta vs. IV-Crush Crossover",
+
+    "Vanna & Charm Dealer Flows",
+
+    "Volatility Cone & OI Heatmap"
 
 ])
 
+window = chain[
+    (chain["STRIKE"] >= spot - strike_window)
+    &
+    (chain["STRIKE"] <= spot + strike_window)
+].copy()
+
+strike_list = sorted(
+    chain["STRIKE"].unique().tolist()
+)
+
+default_index = int(
+    np.argmin(
+        np.abs(
+            np.array(strike_list) - spot
+        )
+    )
+)
+
 
 # ============================================================
-# TAB 1: RETURN PREDICTIONS
+# TAB 1: GAMMA EXPOSURE
 # ============================================================
-
-latest_probability = None
-model_report = None
 
 with tab1:
 
     st.subheader(
-        f"Return Prediction Model: {ticker}"
+        "Dealer Gamma Exposure by Strike"
     )
 
-    try:
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(14, 8),
+        sharex=True
+    )
 
-        (
-            model_report,
-            prediction_df,
-            latest_probability,
-            cv_scores
-        ) = train_evaluate(
-            data,
-            feature_cols,
-            "direction_target",
-            horizon
-        )
+    fig.patch.set_facecolor("#0e1117")
 
-        col1, col2, col3 = st.columns(3)
+    width = 20
 
-        col1.metric(
-            f"Probability of Positive {horizon}D Return",
-            f"{latest_probability:.1%}"
-        )
+    ax1.bar(
+        window["STRIKE"] - 10,
+        window["CALL_GEX_CR"],
+        width=width,
+        color="#00E676",
+        label="Call Gamma"
+    )
 
-        col2.metric(
-            "Selected ML Model",
-            model_report["Selected Model"]
-        )
+    ax1.bar(
+        window["STRIKE"] + 10,
+        window["PUT_GEX_CR"],
+        width=width,
+        color="#FF5252",
+        label="Put Gamma"
+    )
 
-        auc = model_report["ROC-AUC"]
+    ax1.axvline(
+        spot,
+        color="#40C4FF",
+        linestyle="--",
+        label="Spot"
+    )
 
-        col3.metric(
-            "Holdout ROC-AUC",
-            f"{auc:.3f}"
-            if np.isfinite(auc)
-            else "N/A"
-        )
+    ax1.axvline(
+        call_wall,
+        color="#00E676",
+        linestyle=":",
+        label="Call Wall"
+    )
 
-        st.markdown("### Model Validation")
+    ax1.axvline(
+        put_wall,
+        color="#FF4081",
+        linestyle=":",
+        label="Put Wall"
+    )
 
-        st.dataframe(
-            pd.DataFrame([model_report]),
-            use_container_width=True,
-            hide_index=True
-        )
+    ax1.set_ylabel(
+        "GEX (₹ Cr / 1% Move)"
+    )
 
-        st.markdown(
-            "### Walk-Forward Model Comparison"
-        )
+    ax1.legend()
 
-        st.dataframe(
-            cv_scores,
-            use_container_width=True,
-            hide_index=True
-        )
+    ax1.grid(alpha=0.2)
 
-        st.markdown(
-            "### Historical Holdout Probabilities"
-        )
+    ax2.plot(
+        window["STRIKE"],
+        window["NET_GEX_CR"],
+        color="#82B1FF",
+        marker="o",
+        label="Net GEX"
+    )
 
-        fig, ax = plt.subplots(figsize=(12, 4))
+    ax2.axhline(
+        0,
+        color="grey"
+    )
 
-        ax.plot(
-            prediction_df.index,
-            prediction_df["Probability"],
-            label="Predicted Probability"
-        )
+    ax2.axvline(
+        spot,
+        color="#40C4FF",
+        linestyle="--"
+    )
 
-        ax.axhline(
-            probability_threshold,
-            linestyle="--",
-            color="green",
-            label="Upper Threshold"
-        )
+    ax2.fill_between(
+        window["STRIKE"],
+        window["NET_GEX_CR"],
+        0,
+        where=window["NET_GEX_CR"] >= 0,
+        color="#00E676",
+        alpha=0.2
+    )
 
-        ax.axhline(
-            1 - probability_threshold,
-            linestyle="--",
-            color="red",
-            label="Lower Threshold"
-        )
+    ax2.fill_between(
+        window["STRIKE"],
+        window["NET_GEX_CR"],
+        0,
+        where=window["NET_GEX_CR"] < 0,
+        color="#FF5252",
+        alpha=0.2
+    )
 
-        ax.set_ylabel("Probability")
+    ax2.set_xlabel("Strike Price")
 
-        ax.set_title(
-            "Out-of-Sample Return Probabilities"
-        )
+    ax2.set_ylabel("Net GEX (₹ Cr)")
 
-        ax.legend()
+    ax2.grid(alpha=0.2)
 
-        ax.grid(alpha=0.2)
+    ax2.legend()
 
-        st.pyplot(fig)
+    plt.tight_layout()
 
-        plt.close(fig)
+    st.pyplot(fig)
 
-        if latest_probability >= probability_threshold:
+    plt.close(fig)
 
-            st.success(
-                "The model estimates an elevated "
-                "probability of positive returns."
-            )
+    st.markdown(
+        "### Option Chain & Dealer Exposure"
+    )
 
-        elif latest_probability <= 1 - probability_threshold:
+    display_columns = [
+        "STRIKE",
+        "CALL_LTP",
+        "PUT_LTP",
+        "CALL_IV",
+        "PUT_IV",
+        "CALL_OI",
+        "PUT_OI",
+        "CALL_DELTA",
+        "PUT_DELTA",
+        "CALL_GAMMA",
+        "PUT_GAMMA",
+        "NET_GEX_CR",
+        "NET_DEX_CR"
+    ]
 
-            st.warning(
-                "The model estimates a relatively low "
-                "probability of positive returns."
-            )
+    st.dataframe(
+        window[display_columns],
+        use_container_width=True,
+        hide_index=True
+    )
 
-        else:
-
-            st.info(
-                "No high-confidence directional "
-                "classification."
-            )
-
-        if horizon == 5:
-
-            st.caption(
-                "Five-day forecasts overlap. "
-                "A separate tranche-based execution "
-                "backtest is required before interpreting "
-                "these probabilities as a trading strategy."
-            )
-
-    except Exception as error:
-
-        st.warning(
-            f"Return model unavailable: {error}"
-        )
+    st.download_button(
+        "Download Analysed Option Chain",
+        data=chain.to_csv(index=False),
+        file_name="nifty_analysed_chain.csv",
+        mime="text/csv"
+    )
 
 
 # ============================================================
-# TAB 2: VOLATILITY REGIME
+# TAB 2: THETA EROSION & EXPIRY SIMULATOR
 # ============================================================
-
-volatility_probability = None
 
 with tab2:
 
     st.subheader(
-        "Realised vs Implied Volatility Forecasting"
+        "Theta Erosion & Expiry Payoff Simulator"
     )
 
-    st.write(
-        "Upload historical implied volatility observations "
-        "to train the volatility-regime classifier."
+    a, b, c, d = st.columns(4)
+
+    selected_strike = a.selectbox(
+        "Strike",
+        strike_list,
+        index=default_index,
+        key="theta_strike"
     )
 
-    historical_iv_file = st.file_uploader(
-        "Historical ATM IV CSV",
-        type=["csv"],
-        key="historical_iv"
+    option_type = b.selectbox(
+        "Option Type",
+        ["CE", "PE"],
+        key="theta_type"
     )
 
-    st.caption(
-        "Required columns: DATE, ATM_IV. "
-        "ATM_IV must be expressed in percent."
+    row = chain[
+        chain["STRIKE"] == selected_strike
+    ].iloc[0]
+
+    default_iv = float(
+        row["CALL_IV"]
+        if option_type == "CE"
+        else row["PUT_IV"]
     )
 
-    if historical_iv_file is not None:
+    default_premium = float(
+        row["CALL_LTP"]
+        if option_type == "CE"
+        else row["PUT_LTP"]
+    )
 
-        try:
+    if default_premium <= 0:
 
-            iv_data = pd.read_csv(
-                historical_iv_file
-            )
+        default_premium = bsm_price(
+            spot,
+            selected_strike,
+            T,
+            default_iv / 100,
+            option_type,
+            risk_free_rate
+        )
 
-            iv_data.columns = [
-                str(c).strip().upper()
-                for c in iv_data.columns
-            ]
+    premium = c.number_input(
+        "Entry Premium (₹)",
+        min_value=0.01,
+        value=max(0.01, default_premium),
+        key="theta_premium"
+    )
 
-            required = {"DATE", "ATM_IV"}
+    sim_iv = d.number_input(
+        "IV (%)",
+        min_value=0.1,
+        value=max(0.1, default_iv),
+        key="theta_iv"
+    )
 
-            if not required.issubset(iv_data.columns):
+    metrics = bsm_full_metrics(
+        spot,
+        selected_strike,
+        T,
+        sim_iv / 100,
+        option_type,
+        risk_free_rate
+    )
 
-                raise ValueError(
-                    "CSV requires DATE and ATM_IV."
-                )
+    fair_value = metrics[0]
+    delta = metrics[1]
+    gamma = metrics[2]
+    theta = metrics[4]
 
-            iv_data["DATE"] = pd.to_datetime(
-                iv_data["DATE"]
-            )
+    intrinsic = (
+        max(spot - selected_strike, 0)
+        if option_type == "CE"
+        else max(selected_strike - spot, 0)
+    )
 
-            iv_data["ATM_IV"] = pd.to_numeric(
-                iv_data["ATM_IV"],
-                errors="coerce"
-            )
+    extrinsic = max(
+        premium - intrinsic,
+        0
+    )
 
-            iv_data = (
-                iv_data
-                .set_index("DATE")
-                .sort_index()
-            )
+    breakeven = (
+        selected_strike + premium
+        if option_type == "CE"
+        else selected_strike - premium
+    )
 
-            vol_data = data.join(
-                iv_data[["ATM_IV"]],
-                how="left"
-            )
+    m1, m2, m3, m4 = st.columns(4)
 
-            future_squared_returns = sum(
+    m1.metric(
+        "Extrinsic Value",
+        f"₹{extrinsic:.2f}"
+    )
 
-                vol_data["log_ret"]
-                .shift(-i)
-                .pow(2)
+    m2.metric(
+        "Daily Theta",
+        f"₹{theta:.2f}"
+    )
 
-                for i in range(
-                    1,
-                    horizon + 1
-                )
+    m3.metric(
+        "Delta / Gamma",
+        f"{delta:.3f}",
+        f"Gamma: {gamma:.5f}"
+    )
 
-            )
+    m4.metric(
+        "Expiry Breakeven",
+        f"{breakeven:,.2f}"
+    )
 
-            vol_data["FUTURE_RV"] = (
-                np.sqrt(
-                    252
-                    * future_squared_returns
-                    / horizon
-                )
-                * 100
-            )
+    fractions = np.linspace(
+        0,
+        0.99,
+        30
+    )
 
-            vol_data["rv_target"] = np.where(
+    remaining_prices = []
 
-                vol_data["FUTURE_RV"].notna()
-                & vol_data["ATM_IV"].notna(),
+    for frac in fractions:
 
-                (
-                    vol_data["FUTURE_RV"]
-                    > vol_data["ATM_IV"]
-                ).astype(float),
+        remaining_T = max(
+            T * (1 - frac),
+            1e-8
+        )
 
-                np.nan
-            )
+        price = bsm_price(
+            spot,
+            selected_strike,
+            remaining_T,
+            sim_iv / 100,
+            option_type,
+            risk_free_rate
+        )
 
-            vol_features = (
-                feature_cols + ["ATM_IV"]
-            )
+        remaining_prices.append(price)
 
-            (
-                vol_report,
-                vol_predictions,
-                volatility_probability,
-                vol_cv
-            ) = train_evaluate(
-                vol_data,
-                vol_features,
-                "rv_target",
-                horizon
-            )
+    expiry_spots = np.linspace(
+        spot - 500,
+        spot + 500,
+        100
+    )
 
-            st.metric(
-                f"P(Realised Volatility > IV) "
-                f"over {horizon} Days",
-                f"{volatility_probability:.1%}"
-            )
+    if option_type == "CE":
 
-            st.dataframe(
-                pd.DataFrame([vol_report]),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.caption(
-                "Future realised volatility is estimated "
-                "from the root mean square of daily log "
-                "returns. IV maturity and timestamps must "
-                "be comparable."
-            )
-
-        except Exception as error:
-
-            st.warning(
-                f"Volatility model unavailable: {error}"
-            )
+        payoff = np.maximum(
+            expiry_spots - selected_strike,
+            0
+        ) - premium
 
     else:
 
-        st.info(
-            "Historical implied volatility data is "
-            "required for this model."
-        )
+        payoff = np.maximum(
+            selected_strike - expiry_spots,
+            0
+        ) - premium
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(14, 5)
+    )
+
+    ax1.plot(
+        fractions * 100,
+        remaining_prices,
+        color="#40C4FF",
+        linewidth=2
+    )
+
+    ax1.set_title(
+        "BSM Premium Decay"
+    )
+
+    ax1.set_xlabel(
+        "Time Elapsed (%)"
+    )
+
+    ax1.set_ylabel(
+        "Option Premium (₹)"
+    )
+
+    ax1.grid(alpha=0.2)
+
+    ax2.plot(
+        expiry_spots,
+        payoff,
+        color="#82B1FF",
+        linewidth=2
+    )
+
+    ax2.axhline(
+        0,
+        color="grey"
+    )
+
+    ax2.axvline(
+        spot,
+        color="#40C4FF",
+        linestyle="--"
+    )
+
+    ax2.set_title(
+        "Expiry Payoff"
+    )
+
+    ax2.set_xlabel(
+        "NIFTY at Expiry"
+    )
+
+    ax2.set_ylabel(
+        "PnL per Index Unit (₹)"
+    )
+
+    ax2.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    st.pyplot(fig)
+
+    plt.close(fig)
+
+    st.caption(
+        "The simulator holds spot and implied "
+        "volatility constant for the time-decay "
+        "trajectory. Actual option prices may differ."
+    )
 
 
 # ============================================================
-# TAB 3: OPTIONS EXPOSURE
+# TAB 3: THETA VS IV-CRUSH
 # ============================================================
-
-dealer_results = None
-dealer_metrics = None
 
 with tab3:
 
     st.subheader(
-        "Gamma, Delta, Vanna and Charm Analytics"
+        "Theta vs. IV-Crush Crossover"
     )
 
-    option_file = st.file_uploader(
-        "Upload Cleaned Option Chain CSV",
-        type=["csv"],
-        key="option_chain"
+    a, b, c, d = st.columns(4)
+
+    xo_strike = a.selectbox(
+        "Strike",
+        strike_list,
+        index=default_index,
+        key="xo_strike"
     )
+
+    xo_type = b.selectbox(
+        "Option Type",
+        ["CE", "PE"],
+        key="xo_type"
+    )
+
+    xo_row = chain[
+        chain["STRIKE"] == xo_strike
+    ].iloc[0]
+
+    initial_iv = c.number_input(
+        "Initial IV (%)",
+        min_value=1.0,
+        value=float(
+            xo_row["CALL_IV"]
+            if xo_type == "CE"
+            else xo_row["PUT_IV"]
+        ),
+        key="xo_iv"
+    )
+
+    max_crush = d.slider(
+        "Maximum IV Crush (pp)",
+        1.0,
+        12.0,
+        6.0,
+        0.5
+    )
+
+    initial_sigma = initial_iv / 100
+
+    initial_price = bsm_price(
+        spot,
+        xo_strike,
+        T,
+        initial_sigma,
+        xo_type,
+        risk_free_rate
+    )
+
+    time_fractions = np.linspace(
+        0.01,
+        0.92,
+        60
+    )
+
+    iv_drops = np.linspace(
+        0,
+        min(max_crush, initial_iv * 0.85),
+        60
+    )
+
+    theta_loss = np.zeros(
+        (len(iv_drops), len(time_fractions))
+    )
+
+    iv_loss = np.zeros_like(theta_loss)
+
+    combined_prices = np.zeros_like(theta_loss)
+
+    for i, iv_drop in enumerate(iv_drops):
+
+        for j, frac in enumerate(time_fractions):
+
+            remaining_T = max(
+                T * (1 - frac),
+                1e-8
+            )
+
+            time_only_price = bsm_price(
+                spot,
+                xo_strike,
+                remaining_T,
+                initial_sigma,
+                xo_type,
+                risk_free_rate
+            )
+
+            shocked_sigma = max(
+                0.0001,
+                initial_sigma - iv_drop / 100
+            )
+
+            combined_price = bsm_price(
+                spot,
+                xo_strike,
+                remaining_T,
+                shocked_sigma,
+                xo_type,
+                risk_free_rate
+            )
+
+            theta_loss[i, j] = (
+                initial_price - time_only_price
+            )
+
+            iv_loss[i, j] = (
+                time_only_price - combined_price
+            )
+
+            combined_prices[i, j] = combined_price
+
+    dominance = iv_loss - theta_loss
+
+    fig, (ax1, ax2) = plt.subplots(
+        1,
+        2,
+        figsize=(15, 5)
+    )
+
+    X, Y = np.meshgrid(
+        time_fractions * 100,
+        iv_drops
+    )
+
+    contour = ax1.contourf(
+        X,
+        Y,
+        dominance,
+        levels=30,
+        cmap="RdBu_r"
+    )
+
+    fig.colorbar(
+        contour,
+        ax=ax1,
+        label="IV Loss - Theta Loss (₹)"
+    )
+
+    if dominance.min() <= 0 <= dominance.max():
+
+        ax1.contour(
+            X,
+            Y,
+            dominance,
+            levels=[0],
+            colors=["yellow"],
+            linewidths=2
+        )
+
+    ax1.set_title(
+        "Theta vs IV-Crush Dominance"
+    )
+
+    ax1.set_xlabel(
+        "Time Elapsed (%)"
+    )
+
+    ax1.set_ylabel(
+        "IV Decline (Percentage Points)"
+    )
+
+    selected_indices = [
+        0,
+        len(iv_drops) // 3,
+        2 * len(iv_drops) // 3,
+        -1
+    ]
+
+    for idx in selected_indices:
+
+        ax2.plot(
+            time_fractions * 100,
+            combined_prices[idx],
+            label=f"IV -{iv_drops[idx]:.1f}pp"
+        )
+
+    ax2.set_title(
+        "Option Premium Under IV Scenarios"
+    )
+
+    ax2.set_xlabel(
+        "Time Elapsed (%)"
+    )
+
+    ax2.set_ylabel(
+        "Remaining Premium (₹)"
+    )
+
+    ax2.legend()
+
+    ax2.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    st.pyplot(fig)
+
+    plt.close(fig)
 
     st.caption(
-        "Required columns: STRIKE, CALL_OI, PUT_OI, "
-        "CALL_IV, PUT_IV."
+        "These are theoretical BSM scenarios, "
+        "not forecasts of intraday implied volatility."
     )
 
-    if option_file is not None:
 
-        try:
+# ============================================================
+# TAB 4: VANNA & CHARM
+# ============================================================
 
-            chain = pd.read_csv(option_file)
+with tab4:
 
-            chain.columns = [
-                str(c).strip().upper()
-                for c in chain.columns
-            ]
+    st.subheader(
+        "Vanna & Charm Dealer Hedge Scenarios"
+    )
 
-            required_cols = [
+    st.markdown(
+        "### Strike-Level Hedge Adjustments"
+    )
+
+    vanna_rows = []
+    charm_rows = []
+
+    for _, row in window.iterrows():
+
+        single_row = pd.DataFrame([row])
+
+        vanna_value = calculate_hedge_adjustment(
+            single_row,
+            spot,
+            T,
+            risk_free_rate,
+            lot_size,
+            iv_change_pp=-1
+        )
+
+        charm_value = calculate_hedge_adjustment(
+            single_row,
+            spot,
+            T,
+            risk_free_rate,
+            lot_size,
+            elapsed_days=min(
+                1,
+                days_to_expiry * 0.99
+            )
+        )
+
+        vanna_rows.append(vanna_value)
+        charm_rows.append(charm_value)
+
+    vc_df = window.copy()
+
+    vc_df["VANNA_HEDGE_CR"] = vanna_rows
+    vc_df["CHARM_HEDGE_CR"] = charm_rows
+
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(14, 8),
+        sharex=True
+    )
+
+    ax1.bar(
+        vc_df["STRIKE"],
+        vc_df["VANNA_HEDGE_CR"],
+        width=30,
+        color=np.where(
+            vc_df["VANNA_HEDGE_CR"] >= 0,
+            "#00E676",
+            "#FF5252"
+        )
+    )
+
+    ax1.axhline(
+        0,
+        color="grey"
+    )
+
+    ax1.axvline(
+        spot,
+        color="#40C4FF",
+        linestyle="--"
+    )
+
+    ax1.set_title(
+        "Estimated Hedge Adjustment: IV -1pp"
+    )
+
+    ax1.set_ylabel(
+        "₹ Crore Notional"
+    )
+
+    ax1.grid(alpha=0.2)
+
+    ax2.bar(
+        vc_df["STRIKE"],
+        vc_df["CHARM_HEDGE_CR"],
+        width=30,
+        color=np.where(
+            vc_df["CHARM_HEDGE_CR"] >= 0,
+            "#40C4FF",
+            "#FFAB40"
+        )
+    )
+
+    ax2.axhline(
+        0,
+        color="grey"
+    )
+
+    ax2.axvline(
+        spot,
+        color="#40C4FF",
+        linestyle="--"
+    )
+
+    ax2.set_title(
+        "Estimated Hedge Adjustment: Time Passage"
+    )
+
+    ax2.set_xlabel(
+        "Strike Price"
+    )
+
+    ax2.set_ylabel(
+        "₹ Crore Notional"
+    )
+
+    ax2.grid(alpha=0.2)
+
+    plt.tight_layout()
+
+    st.pyplot(fig)
+
+    plt.close(fig)
+
+    st.dataframe(
+        vc_df[
+            [
                 "STRIKE",
                 "CALL_OI",
                 "PUT_OI",
-                "CALL_IV",
-                "PUT_IV"
+                "CALL_VANNA",
+                "PUT_VANNA",
+                "CALL_CHARM",
+                "PUT_CHARM",
+                "VANNA_HEDGE_CR",
+                "CHARM_HEDGE_CR"
+            ]
+        ],
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.warning(
+        "Vanna and Charm outputs represent changes "
+        "in hypothetical hedge notional. They are "
+        "not observed dealer purchases or sales."
+    )
+
+
+# ============================================================
+# TAB 5: VOLATILITY CONE & OI HEATMAP
+# ============================================================
+
+with tab5:
+
+    st.subheader(
+        "NIFTY Volatility Cone & OI Heatmap"
+    )
+
+    hist = fetch_historical_nifty()
+
+    left, right = st.columns([1.15, 1])
+
+    with left:
+
+        st.markdown(
+            "### Five-Year Realised Volatility Cone"
+        )
+
+        if not hist.empty and len(hist) > 65:
+
+            hist = hist.copy()
+
+            hist["RET"] = np.log(
+                hist["CLOSE"]
+                / hist["CLOSE"].shift(1)
+            )
+
+            periods = [
+                5, 10, 20, 30, 60
             ]
 
-            for col in required_cols:
+            cone_rows = []
 
-                if col not in chain.columns:
+            for p in periods:
 
-                    raise ValueError(
-                        f"Missing column: {col}"
-                    )
+                rv = (
+                    hist["RET"]
+                    .rolling(p)
+                    .std()
+                    * np.sqrt(252)
+                    * 100
+                ).dropna()
 
-                chain[col] = pd.to_numeric(
-                    chain[col],
-                    errors="coerce"
-                )
+                cone_rows.append({
 
-            chain = chain.dropna(
-                subset=required_cols
-            )
+                    "Tenor": p,
 
-            chain = chain[
-                (chain["STRIKE"] > 0)
-                & (chain["CALL_OI"] >= 0)
-                & (chain["PUT_OI"] >= 0)
-                & (chain["CALL_IV"] > 0)
-                & (chain["PUT_IV"] > 0)
-            ].copy()
+                    "Min": rv.min(),
 
-            if chain.empty:
+                    "Q25": rv.quantile(0.25),
 
-                raise ValueError(
-                    "No valid option-chain rows."
-                )
+                    "Median": rv.median(),
 
-            if chain["STRIKE"].duplicated().any():
+                    "Q75": rv.quantile(0.75),
 
-                raise ValueError(
-                    "Duplicate strikes detected. "
-                    "Upload one expiry at a time."
-                )
+                    "Max": rv.max()
 
-            spot = st.number_input(
-                "Underlying Spot",
-                min_value=1.0,
-                value=float(
-                    raw_data["close"].iloc[-1]
-                )
-            )
+                })
 
-            lot_size = st.number_input(
-                "Contract Lot Size",
-                min_value=1,
-                value=65
-            )
-
-            days_to_expiry = st.number_input(
-                "Calendar Days to Expiry",
-                min_value=0.01,
-                value=5.0
-            )
-
-            risk_free_rate = st.number_input(
-                "Risk-Free Rate (%)",
-                value=6.5
-            ) / 100
-
-            T = days_to_expiry / 365.25
-
-            dealer_results = calculate_dealer_exposure(
-                chain,
-                spot,
-                T,
-                risk_free_rate,
-                lot_size
-            )
-
-            net_gex = float(
-                dealer_results["NET_GEX"].sum()
-            )
-
-            net_dex = float(
-                dealer_results["NET_DEX"].sum()
-            )
-
-            vanna_flow = hedge_scenario(
-                chain,
-                spot,
-                T,
-                risk_free_rate,
-                lot_size,
-                iv_change_pp=-1
-            )
-
-            charm_flow = hedge_scenario(
-                chain,
-                spot,
-                T,
-                risk_free_rate,
-                lot_size,
-                days_elapsed=min(
-                    1,
-                    days_to_expiry * 0.99
-                )
-            )
-
-            dealer_metrics = {
-
-                "GEX": net_gex,
-
-                "DEX": net_dex,
-
-                "Vanna": vanna_flow,
-
-                "Charm": charm_flow
-
-            }
-
-            c1, c2, c3, c4 = st.columns(4)
-
-            c1.metric(
-                "Net GEX (₹ Cr / 1% Move)",
-                f"{net_gex:,.2f}"
-            )
-
-            c2.metric(
-                "Dealer-Book DEX (₹ Cr)",
-                f"{net_dex:,.2f}"
-            )
-
-            c3.metric(
-                "IV -1pp Hedge Adjustment (₹ Cr)",
-                f"{vanna_flow:+,.2f}"
-            )
-
-            c4.metric(
-                "1D Hedge Adjustment (₹ Cr)",
-                f"{charm_flow:+,.2f}"
-            )
-
-            st.markdown(
-                "### Gamma Exposure by Strike"
-            )
+            cone = pd.DataFrame(cone_rows)
 
             fig, ax = plt.subplots(
-                figsize=(12, 5)
+                figsize=(9, 5)
             )
 
-            ax.bar(
-                dealer_results["STRIKE"] - 10,
-                dealer_results["CALL_GEX"],
-                width=20,
-                label="Call GEX"
+            ax.fill_between(
+                cone["Tenor"],
+                cone["Min"],
+                cone["Max"],
+                color="#546E7A",
+                alpha=0.2,
+                label="Historical Min-Max"
             )
 
-            ax.bar(
-                dealer_results["STRIKE"] + 10,
-                dealer_results["PUT_GEX"],
-                width=20,
-                label="Put GEX"
+            ax.fill_between(
+                cone["Tenor"],
+                cone["Q25"],
+                cone["Q75"],
+                color="#40C4FF",
+                alpha=0.35,
+                label="25th-75th Percentile"
             )
 
-            ax.axvline(
-                spot,
+            ax.plot(
+                cone["Tenor"],
+                cone["Median"],
+                color="#00E676",
+                marker="o",
+                label="Median RV"
+            )
+
+            ax.axhline(
+                atm_iv,
+                color="#FF5252",
                 linestyle="--",
-                color="black",
-                label="Spot"
+                label=f"ATM IV: {atm_iv:.2f}%"
             )
 
-            ax.set_xlabel("Strike Price")
+            ax.set_xlabel(
+                "Lookback (Trading Days)"
+            )
 
             ax.set_ylabel(
-                "GEX (₹ Crores per 1% Move)"
+                "Annualised Volatility (%)"
             )
 
             ax.legend()
@@ -1268,183 +1823,101 @@ with tab3:
             plt.close(fig)
 
             st.dataframe(
-                dealer_results[
-                    [
-                        "STRIKE",
-                        "CALL_GEX",
-                        "PUT_GEX",
-                        "NET_GEX",
-                        "NET_DEX"
-                    ]
-                ],
+                cone,
                 use_container_width=True,
                 hide_index=True
             )
 
-            st.warning(
-                "Dealer positions are assumed, not "
-                "observed. Open interest alone does not "
-                "identify actual institutional inventories."
-            )
-
-        except Exception as error:
-
-            st.error(
-                f"Options analysis error: {error}"
-            )
-
-    else:
-
-        st.info(
-            "Upload a matching option-chain CSV "
-            "to enable dealer exposure analysis."
-        )
-
-
-# ============================================================
-# TAB 4: AUTOMATED MARKET COMMENTARY
-# ============================================================
-
-with tab4:
-
-    st.subheader(
-        "Quantitative Market Commentary"
-    )
-
-    st.markdown(
-        f"### Current Research Assessment: {ticker}"
-    )
-
-    if latest_probability is not None:
-
-        st.write(
-            f"The return classifier estimates a "
-            f"**{latest_probability:.1%} probability** "
-            f"of a positive return over the next "
-            f"**{horizon} trading day(s)**."
-        )
-
-        if latest_probability >= probability_threshold:
-
-            st.info(
-                "The directional model indicates a "
-                "higher estimated probability of "
-                "positive returns."
-            )
-
-        elif latest_probability <= 1 - probability_threshold:
-
-            st.warning(
-                "The directional model indicates a "
-                "lower estimated probability of "
-                "positive returns."
-            )
-
         else:
 
-            st.info(
-                "The model does not indicate a "
-                "high-confidence directional outcome."
+            st.warning(
+                "Historical NIFTY data unavailable."
             )
 
-    else:
-
-        st.write(
-            "A validated directional estimate "
-            "is currently unavailable."
-        )
-
-    if volatility_probability is not None:
+    with right:
 
         st.markdown(
-            "### Volatility Assessment"
+            "### Open Interest Change Heatmap"
         )
 
-        st.write(
-            f"The volatility classifier estimates "
-            f"a **{volatility_probability:.1%} "
-            f"probability** that future realised "
-            f"volatility exceeds current implied "
-            f"volatility."
+        heatmap_data = window[
+            [
+                "STRIKE",
+                "CALL_CHG_OI",
+                "PUT_CHG_OI"
+            ]
+        ].copy()
+
+        heatmap_data["STRIKE"] = (
+            heatmap_data["STRIKE"].astype(int)
         )
 
-    else:
-
-        st.write(
-            "Volatility-regime probability is unavailable "
-            "without sufficient historical IV data."
+        heatmap_data = (
+            heatmap_data
+            .set_index("STRIKE")
+            .sort_index(ascending=False)
         )
 
-    if dealer_metrics is not None:
-
-        st.markdown(
-            "### Dealer Positioning Assessment"
+        fig, ax = plt.subplots(
+            figsize=(7, 6)
         )
 
-        gex = dealer_metrics["GEX"]
+        sns.heatmap(
+            heatmap_data,
+            cmap="RdYlGn",
+            center=0,
+            annot=True,
+            fmt=",.0f",
+            ax=ax
+        )
 
-        if gex > 0:
+        ax.set_title(
+            "Call / Put OI Change by Strike"
+        )
 
-            st.write(
-                "The assumed dealer book has positive "
-                "net gamma exposure. Under delta-neutral "
-                "hedging assumptions, this could create "
-                "countercyclical hedging pressure."
+        st.pyplot(fig)
+
+        plt.close(fig)
+
+        a, b = st.columns(2)
+
+        with a:
+
+            st.markdown(
+                "**Top Call OI Concentrations**"
             )
 
-        elif gex < 0:
-
-            st.write(
-                "The assumed dealer book has negative "
-                "net gamma exposure. Under delta-neutral "
-                "hedging assumptions, this could create "
-                "procyclical hedging pressure."
+            st.dataframe(
+                chain.nlargest(
+                    5,
+                    "CALL_OI"
+                )[
+                    ["STRIKE", "CALL_OI"]
+                ],
+                hide_index=True
             )
 
-        else:
+        with b:
 
-            st.write(
-                "Estimated aggregate gamma exposure "
-                "is approximately neutral."
+            st.markdown(
+                "**Top Put OI Concentrations**"
             )
 
-        st.write(
-            f"Under a one-percentage-point IV decline, "
-            f"the model estimates a hedge-notional "
-            f"adjustment of "
-            f"₹{dealer_metrics['Vanna']:+,.2f} crore."
-        )
+            st.dataframe(
+                chain.nlargest(
+                    5,
+                    "PUT_OI"
+                )[
+                    ["STRIKE", "PUT_OI"]
+                ],
+                hide_index=True
+            )
 
-        st.write(
-            f"Under the time-decay scenario, "
-            f"the model estimates a hedge-notional "
-            f"adjustment of "
-            f"₹{dealer_metrics['Charm']:+,.2f} crore."
-        )
+st.divider()
 
-    else:
-
-        st.write(
-            "Dealer-positioning commentary is unavailable "
-            "without a matching option-chain dataset."
-        )
-
-    st.divider()
-
-    st.markdown(
-        "### Model Risk and Interpretation"
-    )
-
-    st.warning(
-        "These outputs are statistical and theoretical "
-        "estimates. They do not establish actual dealer "
-        "positions, guaranteed hedge transactions or "
-        "profitable trading opportunities. Model "
-        "probabilities require independent calibration "
-        "and out-of-sample validation."
-    )
-
-
-# ============================================================
-# END OF APPLICATION
-# ============================================================
+st.caption(
+    "NIFTY 50 Trading Engine | Quantitative Options "
+    "Research Prototype | Model outputs depend on "
+    "data quality and assumed dealer positioning. "
+    "Not investment advice."
+)
