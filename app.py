@@ -83,6 +83,19 @@ def load_security_master():
             + ", ".join(missing)
         )
 
+    for col in [
+        "exchange",
+        "symbol_name",
+        "instrument_segment",
+        "option_type"
+    ]:
+        df[col] = (
+            df[col]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+
     df = df[
         (df["exchange"] == "NSE")
         & (df["symbol_name"] == "NIFTY")
@@ -93,6 +106,7 @@ def load_security_master():
         df["security_id"]
         .astype(str)
         .str.strip()
+        .str.replace(r"\.0$", "", regex=True)
     )
 
     df["strike_price"] = pd.to_numeric(
@@ -110,20 +124,23 @@ def load_security_master():
         errors="coerce"
     )
 
-    return df.dropna(
+    df = df.dropna(
         subset=[
             "strike_price",
             "expiry_date",
-            "lot_size"
+            "lot_size",
+            "security_id"
         ]
     )
+
+    return df
 
 
 # ============================================================
 # 4. INVESTRIGHT API CONNECTION
 # ============================================================
 
-def fetch_ltp(tokens):
+def fetch_ltp(tokens, exchange="NSE"):
 
     if not API_KEY or not ACCESS_TOKEN:
         raise ValueError(
@@ -135,61 +152,114 @@ def fetch_ltp(tokens):
 
     headers = {
         "Authorization": ACCESS_TOKEN.strip(),
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 "
+            "(Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 "
+            "(KHTML, like Gecko) "
+            "Chrome/123.0.0.0 Safari/537.36"
+        )
     }
 
     payload = {
         "data": [
             {
-                "exchange": "NSE",
+                "exchange": exchange,
                 "token": str(token)
             }
             for token in tokens
         ]
     }
 
-    response = requests.put(
-        url,
-        params={"api_key": API_KEY},
-        headers=headers,
-        json=payload,
-        timeout=15
-    )
+    try:
 
-    response.raise_for_status()
-
-    result = response.json()
-
-# Check whether InvestRight reported an API error.
-meta = result.get("meta", {})
-
-if meta.get("statusCode") != "OK":
-    raise ValueError(
-        "InvestRight API status: "
-        + str(meta.get("statusCode"))
-        + " | Message: "
-        + str(meta.get("statusMsg"))
-    )
-
-items = result.get("data", [])
-
-if not items:
-    raise ValueError(
-        "InvestRight returned no market data "
-        "for the requested instrument token."
-    )
-    
-    if not isinstance(items, list):
-        raise ValueError(
-            "Unexpected InvestRight API response."
+        response = requests.put(
+            url,
+            params={"api_key": API_KEY},
+            headers=headers,
+            json=payload,
+            timeout=20
         )
 
-    return {
-        str(item["token"]): item
-        for item in items
-        if isinstance(item, dict)
-        and "token" in item
-    }
+        response.raise_for_status()
+
+    except requests.exceptions.HTTPError:
+
+        raise ValueError(
+            "InvestRight HTTP error: "
+            f"{response.status_code}. "
+            "Check API authorisation and "
+            "market-data permissions."
+        )
+
+    except requests.exceptions.RequestException as error:
+
+        raise ValueError(
+            "InvestRight connection failed: "
+            + str(error)
+        )
+
+    try:
+
+        result = response.json()
+
+    except ValueError:
+
+        raise ValueError(
+            "InvestRight returned an invalid JSON response."
+        )
+
+    if not isinstance(result, dict):
+        raise ValueError(
+            "Unexpected InvestRight response structure."
+        )
+
+    meta = result.get("meta", {})
+
+    if not isinstance(meta, dict):
+        meta = {}
+
+    status_code = meta.get("statusCode")
+    status_message = meta.get("statusMsg")
+
+    if status_code is not None and status_code != "OK":
+
+        raise ValueError(
+            "InvestRight API status: "
+            f"{status_code} | "
+            f"Message: {status_message}"
+        )
+
+    items = result.get("data", [])
+
+    if not isinstance(items, list):
+        raise ValueError(
+            "InvestRight returned an unexpected data format."
+        )
+
+    if not items:
+        raise ValueError(
+            "InvestRight returned an empty market-data list "
+            f"for exchange {exchange}. "
+            "Check the instrument token and API entitlement."
+        )
+
+    quotes = {}
+
+    for item in items:
+
+        if not isinstance(item, dict):
+            continue
+
+        token = item.get("token")
+
+        if token is None:
+            continue
+
+        quotes[str(token)] = item
+
+    return quotes
 
 
 # ============================================================
@@ -198,26 +268,52 @@ if not items:
 
 def fetch_nifty_spot():
 
-    quotes = fetch_ltp(["26000"])
+    # IMPORTANT:
+    # Token 26000 is not yet verified for InvestRight.
+    # Configure the correct token in Streamlit Secrets
+    # once confirmed from InvestRight documentation.
 
-    item = quotes.get("26000")
+    spot_token = str(
+        st.secrets.get("HDFC_NIFTY_SPOT_TOKEN", "")
+    ).strip()
+
+    if not spot_token:
+
+        raise ValueError(
+            "NIFTY spot token is not configured. "
+            "Confirm the NIFTY 50 index token with "
+            "InvestRight and add "
+            "HDFC_NIFTY_SPOT_TOKEN to Streamlit Secrets."
+        )
+
+    quotes = fetch_ltp(
+        [spot_token],
+        exchange="NSE"
+    )
+
+    item = quotes.get(spot_token)
 
     if item is None:
+
         raise ValueError(
             "NIFTY spot quote unavailable. "
-            "The InvestRight API did not return "
-            "a quote for token 26000. "
+            f"Requested token: {spot_token}. "
             f"Returned tokens: {list(quotes.keys())}"
         )
 
-    spot = float(item.get("ltp", 0))
+    spot = pd.to_numeric(
+        item.get("ltp"),
+        errors="coerce"
+    )
 
-    if spot <= 0:
+    if not np.isfinite(spot) or spot <= 0:
+
         raise ValueError(
-            "Invalid NIFTY spot value."
+            "InvestRight returned an invalid NIFTY spot price."
         )
 
-    return spot
+    return float(spot)
+
 
 # ============================================================
 # 6. BLACK-SCHOLES-MERTON ENGINE
@@ -387,9 +483,14 @@ def build_option_chain(
         )
     ]
 
+    contracts = contracts[
+        contracts["option_type"].isin(["CE", "PE"])
+    ]
+
     if contracts.empty:
         raise ValueError(
-            "No NIFTY option contracts found."
+            "No NIFTY option contracts found "
+            "for the selected expiry and strike range."
         )
 
     tokens = (
@@ -438,9 +539,6 @@ def build_option_chain(
             contract["option_type"]
         ).upper()
 
-        if option_type not in ["CE", "PE"]:
-            continue
-
         strike = float(
             contract["strike_price"]
         )
@@ -474,7 +572,7 @@ def build_option_chain(
 
     if not rows:
         raise ValueError(
-            "No valid option quotes returned."
+            "No valid NIFTY option quotes were returned."
         )
 
     return pd.DataFrame(rows)
@@ -522,8 +620,9 @@ def calculate_greeks(
             for metrics in greek_rows
         ]
 
-    # Hypothetical dealer positioning:
+    # Illustrative dealer positioning assumption:
     # Long calls and short puts.
+    # This is not actual dealer inventory.
 
     result["DEALER_SIGN"] = np.where(
         result["TYPE"] == "CE",
@@ -604,14 +703,26 @@ def calculate_gamma_flip(
         101
     )
 
+    values = [
+        total_gex(level)
+        for level in levels
+    ]
+
     roots = []
 
-    for left, right in zip(
-        levels[:-1],
-        levels[1:]
-    ):
+    for i in range(len(levels) - 1):
 
-        if total_gex(left) * total_gex(right) < 0:
+        left = levels[i]
+        right = levels[i + 1]
+
+        left_value = values[i]
+        right_value = values[i + 1]
+
+        if left_value == 0:
+
+            roots.append(left)
+
+        elif left_value * right_value < 0:
 
             roots.append(
                 brentq(
@@ -650,7 +761,7 @@ risk_free_rate = st.sidebar.number_input(
     step=0.1
 ) / 100
 
-refresh = st.sidebar.button(
+st.sidebar.button(
     "Refresh InvestRight Data"
 )
 
@@ -683,8 +794,13 @@ try:
 
     now = datetime.now(IST)
 
-    # Reads your uploaded GitHub CSV directly.
     master = load_security_master()
+
+    if master.empty:
+        raise ValueError(
+            "No NIFTY OPTIDX contracts found "
+            "in the security master."
+        )
 
     spot = fetch_nifty_spot()
 
