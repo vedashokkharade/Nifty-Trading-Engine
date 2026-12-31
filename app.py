@@ -34,17 +34,21 @@ plt.style.use("dark_background")
 # 2. STREAMLIT SECRETS
 # ============================================================
 
-API_KEY = st.secrets.get(
-    "HDFC_API_KEY", ""
-)
+API_KEY = str(
+    st.secrets.get("HDFC_API_KEY", "")
+).strip()
 
-API_SECRET = st.secrets.get(
-    "HDFC_API_SECRET", ""
-)
+ACCESS_TOKEN = str(
+    st.secrets.get("HDFC_ACCESS_TOKEN", "")
+).strip()
 
-ACCESS_TOKEN = st.secrets.get(
-    "HDFC_ACCESS_TOKEN", ""
-)
+API_SECRET = str(
+    st.secrets.get("HDFC_API_SECRET", "")
+).strip()
+
+NIFTY_SPOT_TOKEN = str(
+    st.secrets.get("HDFC_NIFTY_SPOT_TOKEN", "")
+).strip()
 
 
 # ============================================================
@@ -54,11 +58,10 @@ ACCESS_TOKEN = st.secrets.get(
 @st.cache_data(ttl=43200)
 def load_security_master():
 
-    file_path = "ir-security-master.csv"
-
     df = pd.read_csv(
-        file_path,
-        low_memory=False
+        "ir-security-master.csv",
+        low_memory=False,
+        dtype={"security_id": str}
     )
 
     required = [
@@ -121,6 +124,7 @@ def load_security_master():
 
     df["expiry_date"] = pd.to_datetime(
         df["expiry_date"],
+        format="%d/%m/%y",
         errors="coerce"
     )
 
@@ -128,30 +132,67 @@ def load_security_master():
         subset=[
             "strike_price",
             "expiry_date",
-            "lot_size",
-            "security_id"
+            "lot_size"
         ]
     )
+
+    if df.empty:
+        raise ValueError(
+            "No NIFTY OPTIDX contracts found "
+            "in the security master."
+        )
 
     return df
 
 
 # ============================================================
-# 4. INVESTRIGHT API CONNECTION
+# 4. INVESTRIGHT ERROR HANDLING
+# ============================================================
+
+def extract_api_error(response):
+
+    try:
+        result = response.json()
+    except ValueError:
+        return "InvestRight returned a non-JSON error."
+
+    if not isinstance(result, dict):
+        return "Unexpected InvestRight error response."
+
+    meta = result.get("meta", {})
+
+    if not isinstance(meta, dict):
+        meta = {}
+
+    message = (
+        meta.get("statusMsg")
+        or result.get("displayMessage")
+        or result.get("message")
+        or result.get("error")
+    )
+
+    if message:
+        return str(message)
+
+    return "No additional error details provided."
+
+
+# ============================================================
+# 5. INVESTRIGHT API CONNECTION
 # ============================================================
 
 def fetch_ltp(tokens, exchange="NSE"):
 
     if not API_KEY or not ACCESS_TOKEN:
         raise ValueError(
-            "Configure HDFC_API_KEY and "
-            "HDFC_ACCESS_TOKEN in Streamlit Secrets."
+            "HDFC_API_KEY or HDFC_ACCESS_TOKEN "
+            "is missing from Streamlit Secrets."
         )
 
     url = f"{BASE_URL}/fetch-ltp"
 
     headers = {
-        "Authorization": ACCESS_TOKEN.strip(),
+        "Authorization": ACCESS_TOKEN,
         "Content-Type": "application/json",
         "User-Agent": (
             "Mozilla/5.0 "
@@ -182,22 +223,21 @@ def fetch_ltp(tokens, exchange="NSE"):
             timeout=20
         )
 
-        response.raise_for_status()
-
-    except requests.exceptions.HTTPError:
+    except requests.exceptions.RequestException:
 
         raise ValueError(
-            "InvestRight HTTP error: "
-            f"{response.status_code}. "
-            "Check API authorisation and "
-            "market-data permissions."
+            "Could not connect to InvestRight. "
+            "Check the network connection "
+            "and try again."
         )
 
-    except requests.exceptions.RequestException as error:
+    if not response.ok:
+
+        error_message = extract_api_error(response)
 
         raise ValueError(
-            "InvestRight connection failed: "
-            + str(error)
+            f"InvestRight HTTP {response.status_code}: "
+            f"{error_message}"
         )
 
     try:
@@ -207,10 +247,11 @@ def fetch_ltp(tokens, exchange="NSE"):
     except ValueError:
 
         raise ValueError(
-            "InvestRight returned an invalid JSON response."
+            "InvestRight returned invalid JSON."
         )
 
     if not isinstance(result, dict):
+
         raise ValueError(
             "Unexpected InvestRight response structure."
         )
@@ -221,28 +262,30 @@ def fetch_ltp(tokens, exchange="NSE"):
         meta = {}
 
     status_code = meta.get("statusCode")
-    status_message = meta.get("statusMsg")
 
     if status_code is not None and status_code != "OK":
 
         raise ValueError(
             "InvestRight API status: "
-            f"{status_code} | "
-            f"Message: {status_message}"
+            + str(status_code)
+            + " | Message: "
+            + str(meta.get("statusMsg", "Unknown"))
         )
 
     items = result.get("data", [])
 
     if not isinstance(items, list):
+
         raise ValueError(
-            "InvestRight returned an unexpected data format."
+            "Unexpected market-data format."
         )
 
     if not items:
+
         raise ValueError(
-            "InvestRight returned an empty market-data list "
-            f"for exchange {exchange}. "
-            "Check the instrument token and API entitlement."
+            "InvestRight returned an empty market-data list. "
+            f"Exchange: {exchange}. "
+            f"Requested token count: {len(tokens)}."
         )
 
     quotes = {}
@@ -263,41 +306,30 @@ def fetch_ltp(tokens, exchange="NSE"):
 
 
 # ============================================================
-# 5. NIFTY SPOT
+# 6. NIFTY SPOT
 # ============================================================
 
 def fetch_nifty_spot():
 
-    # IMPORTANT:
-    # Token 26000 is not yet verified for InvestRight.
-    # Configure the correct token in Streamlit Secrets
-    # once confirmed from InvestRight documentation.
-
-    spot_token = str(
-        st.secrets.get("HDFC_NIFTY_SPOT_TOKEN", "")
-    ).strip()
-
-    if not spot_token:
+    if not NIFTY_SPOT_TOKEN:
 
         raise ValueError(
-            "NIFTY spot token is not configured. "
-            "Confirm the NIFTY 50 index token with "
-            "InvestRight and add "
-            "HDFC_NIFTY_SPOT_TOKEN to Streamlit Secrets."
+            "HDFC_NIFTY_SPOT_TOKEN is missing "
+            "from Streamlit Secrets."
         )
 
     quotes = fetch_ltp(
-        [spot_token],
+        [NIFTY_SPOT_TOKEN],
         exchange="NSE"
     )
 
-    item = quotes.get(spot_token)
+    item = quotes.get(NIFTY_SPOT_TOKEN)
 
     if item is None:
 
         raise ValueError(
             "NIFTY spot quote unavailable. "
-            f"Requested token: {spot_token}. "
+            f"Requested token: {NIFTY_SPOT_TOKEN}. "
             f"Returned tokens: {list(quotes.keys())}"
         )
 
@@ -309,14 +341,14 @@ def fetch_nifty_spot():
     if not np.isfinite(spot) or spot <= 0:
 
         raise ValueError(
-            "InvestRight returned an invalid NIFTY spot price."
+            "Invalid NIFTY spot price returned."
         )
 
     return float(spot)
 
 
 # ============================================================
-# 6. BLACK-SCHOLES-MERTON ENGINE
+# 7. BLACK-SCHOLES-MERTON ENGINE
 # ============================================================
 
 def bsm_metrics(
@@ -329,6 +361,7 @@ def bsm_metrics(
 ):
 
     if min(S, K, T, sigma) <= 0:
+
         raise ValueError(
             "Invalid Black-Scholes inputs."
         )
@@ -344,8 +377,8 @@ def bsm_metrics(
 
     pdf = norm.pdf(d1)
 
-    gamma = (
-        pdf / (S * sigma * sqrt_T)
+    gamma = pdf / (
+        S * sigma * sqrt_T
     )
 
     vega = (
@@ -410,7 +443,7 @@ def bsm_metrics(
 
 
 # ============================================================
-# 7. IMPLIED VOLATILITY SOLVER
+# 8. IMPLIED VOLATILITY SOLVER
 # ============================================================
 
 def solve_iv(
@@ -438,7 +471,12 @@ def solve_iv(
 
         return (
             bsm_metrics(
-                S, K, T, vol, r, option_type
+                S,
+                K,
+                T,
+                vol,
+                r,
+                option_type
             )["price"]
             - market_price
         )
@@ -457,7 +495,7 @@ def solve_iv(
 
 
 # ============================================================
-# 8. BUILD LIVE NIFTY OPTION CHAIN
+# 9. BUILD LIVE OPTION CHAIN
 # ============================================================
 
 def build_option_chain(
@@ -484,13 +522,16 @@ def build_option_chain(
     ]
 
     contracts = contracts[
-        contracts["option_type"].isin(["CE", "PE"])
+        contracts["option_type"].isin(
+            ["CE", "PE"]
+        )
     ]
 
     if contracts.empty:
+
         raise ValueError(
             "No NIFTY option contracts found "
-            "for the selected expiry and strike range."
+            "for the selected expiry."
         )
 
     tokens = (
@@ -501,9 +542,15 @@ def build_option_chain(
 
     quotes = {}
 
-    for start in range(0, len(tokens), 50):
+    for start in range(
+        0,
+        len(tokens),
+        50
+    ):
 
-        batch = tokens[start:start + 50]
+        batch = tokens[
+            start:start + 50
+        ]
 
         quotes.update(
             fetch_ltp(batch)
@@ -571,15 +618,16 @@ def build_option_chain(
         })
 
     if not rows:
+
         raise ValueError(
-            "No valid NIFTY option quotes were returned."
+            "No valid option quotes returned."
         )
 
     return pd.DataFrame(rows)
 
 
 # ============================================================
-# 9. CALCULATE OPTION GREEKS
+# 10. CALCULATE GREEKS
 # ============================================================
 
 def calculate_greeks(
@@ -593,602 +641,4 @@ def calculate_greeks(
 
     greek_rows = []
 
-    for _, row in result.iterrows():
-
-        metrics = bsm_metrics(
-            spot,
-            row["STRIKE"],
-            T,
-            row["IV"],
-            r,
-            row["TYPE"]
-        )
-
-        greek_rows.append(metrics)
-
-    for greek in [
-        "delta",
-        "gamma",
-        "vega",
-        "theta",
-        "vanna",
-        "charm"
-    ]:
-
-        result[greek.upper()] = [
-            metrics[greek]
-            for metrics in greek_rows
-        ]
-
-    # Illustrative dealer positioning assumption:
-    # Long calls and short puts.
-    # This is not actual dealer inventory.
-
-    result["DEALER_SIGN"] = np.where(
-        result["TYPE"] == "CE",
-        1,
-        -1
-    )
-
-    result["GEX_CR"] = (
-        result["DEALER_SIGN"]
-        * result["OI"]
-        * result["GAMMA"]
-        * result["LOT_SIZE"]
-        * spot**2
-        * 0.01
-        / CRORE
-    )
-
-    result["DEX_CR"] = (
-        result["DEALER_SIGN"]
-        * result["OI"]
-        * result["DELTA"]
-        * result["LOT_SIZE"]
-        * spot
-        / CRORE
-    )
-
-    return result
-
-
-# ============================================================
-# 10. GAMMA FLIP
-# ============================================================
-
-def calculate_gamma_flip(
-    chain,
-    spot,
-    T,
-    r
-):
-
-    valid = chain.dropna(
-        subset=["OI"]
-    )
-
-    if valid.empty:
-        return np.nan
-
-    def total_gex(test_spot):
-
-        total = 0.0
-
-        for _, row in valid.iterrows():
-
-            gamma = bsm_metrics(
-                test_spot,
-                row["STRIKE"],
-                T,
-                row["IV"],
-                r,
-                row["TYPE"]
-            )["gamma"]
-
-            total += (
-                row["DEALER_SIGN"]
-                * row["OI"]
-                * gamma
-                * row["LOT_SIZE"]
-                * test_spot**2
-                * 0.01
-                / CRORE
-            )
-
-        return total
-
-    levels = np.linspace(
-        spot * 0.85,
-        spot * 1.15,
-        101
-    )
-
-    values = [
-        total_gex(level)
-        for level in levels
-    ]
-
-    roots = []
-
-    for i in range(len(levels) - 1):
-
-        left = levels[i]
-        right = levels[i + 1]
-
-        left_value = values[i]
-        right_value = values[i + 1]
-
-        if left_value == 0:
-
-            roots.append(left)
-
-        elif left_value * right_value < 0:
-
-            roots.append(
-                brentq(
-                    total_gex,
-                    left,
-                    right
-                )
-            )
-
-    if not roots:
-        return np.nan
-
-    return min(
-        roots,
-        key=lambda x: abs(x - spot)
-    )
-
-
-# ============================================================
-# 11. SIDEBAR CONTROLS
-# ============================================================
-
-st.sidebar.header("⚙️ Engine Controls")
-
-strike_window = st.sidebar.slider(
-    "Strike Window (± Points)",
-    min_value=500,
-    max_value=2000,
-    value=1000,
-    step=100
-)
-
-risk_free_rate = st.sidebar.number_input(
-    "Risk-Free Rate (%)",
-    value=6.5,
-    step=0.1
-) / 100
-
-st.sidebar.button(
-    "Refresh InvestRight Data"
-)
-
-
-# ============================================================
-# 12. MAIN DASHBOARD
-# ============================================================
-
-st.title("📈 NIFTY 50 Trading Engine")
-
-st.caption(
-    "Data Source: HDFC Securities InvestRight API"
-)
-
-if not API_KEY or not ACCESS_TOKEN:
-
-    st.error(
-        "Configure HDFC_API_KEY and "
-        "HDFC_ACCESS_TOKEN in Streamlit Secrets."
-    )
-
-    st.stop()
-
-
-# ============================================================
-# 13. FETCH MARKET DATA
-# ============================================================
-
-try:
-
-    now = datetime.now(IST)
-
-    master = load_security_master()
-
-    if master.empty:
-        raise ValueError(
-            "No NIFTY OPTIDX contracts found "
-            "in the security master."
-        )
-
-    spot = fetch_nifty_spot()
-
-    future_expiries = sorted(
-        date
-        for date in master["expiry_date"].unique()
-        if pd.Timestamp(date).date() >= now.date()
-    )
-
-    if not future_expiries:
-        raise ValueError(
-            "No upcoming NIFTY expiries found."
-        )
-
-    expiry = pd.Timestamp(
-        future_expiries[0]
-    )
-
-    expiry_dt = datetime(
-        expiry.year,
-        expiry.month,
-        expiry.day,
-        15,
-        30,
-        tzinfo=IST
-    )
-
-    if now >= expiry_dt:
-
-        if len(future_expiries) < 2:
-            raise ValueError(
-                "No unexpired contracts available."
-            )
-
-        expiry = pd.Timestamp(
-            future_expiries[1]
-        )
-
-        expiry_dt = datetime(
-            expiry.year,
-            expiry.month,
-            expiry.day,
-            15,
-            30,
-            tzinfo=IST
-        )
-
-    T = max(
-        (expiry_dt - now).total_seconds()
-        / (365.25 * 86400),
-        1e-8
-    )
-
-    chain = build_option_chain(
-        master,
-        spot,
-        expiry,
-        strike_window,
-        T,
-        risk_free_rate
-    )
-
-    chain = calculate_greeks(
-        chain,
-        spot,
-        T,
-        risk_free_rate
-    )
-
-except Exception as error:
-
-    st.error(
-        f"InvestRight Data Error: {error}"
-    )
-
-    st.stop()
-
-
-# ============================================================
-# 14. MARKET SUMMARY
-# ============================================================
-
-st.caption(
-    f"Active Expiry: {expiry:%d %b %Y} | "
-    f"Updated: {now:%H:%M:%S} IST"
-)
-
-a, b, c = st.columns(3)
-
-a.metric(
-    "NIFTY Spot",
-    f"₹{spot:,.2f}"
-)
-
-b.metric(
-    "Option Contracts",
-    len(chain)
-)
-
-c.metric(
-    "ATM Strike",
-    round(spot / 50) * 50
-)
-
-
-# ============================================================
-# 15. OPEN INTEREST VALIDATION
-# ============================================================
-
-complete_oi = (
-    chain["OI"].notna().all()
-    and (chain["OI"] >= 0).all()
-)
-
-if complete_oi:
-
-    net_gex = float(
-        chain["GEX_CR"].sum()
-    )
-
-    net_dex = float(
-        chain["DEX_CR"].sum()
-    )
-
-    gamma_flip = calculate_gamma_flip(
-        chain,
-        spot,
-        T,
-        risk_free_rate
-    )
-
-    call_chain = chain[
-        chain["TYPE"] == "CE"
-    ]
-
-    put_chain = chain[
-        chain["TYPE"] == "PE"
-    ]
-
-    call_wall = (
-        float(
-            call_chain.loc[
-                call_chain["GEX_CR"].abs().idxmax(),
-                "STRIKE"
-            ]
-        )
-        if not call_chain.empty
-        else np.nan
-    )
-
-    put_wall = (
-        float(
-            put_chain.loc[
-                put_chain["GEX_CR"].abs().idxmax(),
-                "STRIKE"
-            ]
-        )
-        if not put_chain.empty
-        else np.nan
-    )
-
-    k1, k2, k3, k4 = st.columns(4)
-
-    k1.metric(
-        "Net Dealer GEX",
-        f"₹{net_gex:,.2f} Cr"
-    )
-
-    k2.metric(
-        "Dealer DEX",
-        f"₹{net_dex:,.2f} Cr"
-    )
-
-    k3.metric(
-        "Call / Put Walls",
-        f"{call_wall:.0f} / {put_wall:.0f}"
-    )
-
-    k4.metric(
-        "Gamma Flip",
-        (
-            f"{gamma_flip:,.0f}"
-            if np.isfinite(gamma_flip)
-            else "N/A"
-        )
-    )
-
-else:
-
-    st.warning(
-        "The InvestRight LTP response does not "
-        "contain complete open-interest data. "
-        "GEX, DEX and gamma-flip estimates are "
-        "unavailable until genuine OI is supplied "
-        "by an authorised market-data endpoint."
-    )
-
-
-# ============================================================
-# 16. DASHBOARD TABS
-# ============================================================
-
-tab1, tab2, tab3 = st.tabs([
-    "Dealer Gamma Exposure",
-    "Live Option Chain & Greeks",
-    "Market Commentary"
-])
-
-
-# ============================================================
-# TAB 1: GAMMA EXPOSURE
-# ============================================================
-
-with tab1:
-
-    st.subheader(
-        "Dealer Gamma Exposure by Strike"
-    )
-
-    if complete_oi:
-
-        fig, ax = plt.subplots(
-            figsize=(14, 6)
-        )
-
-        colors = np.where(
-            chain["GEX_CR"] >= 0,
-            "#00E676",
-            "#FF5252"
-        )
-
-        ax.bar(
-            chain["STRIKE"],
-            chain["GEX_CR"],
-            width=20,
-            color=colors
-        )
-
-        ax.axvline(
-            spot,
-            color="#40C4FF",
-            linestyle="--",
-            label="NIFTY Spot"
-        )
-
-        ax.set_xlabel(
-            "Strike Price"
-        )
-
-        ax.set_ylabel(
-            "GEX (₹ Crores per 1% Move)"
-        )
-
-        ax.set_title(
-            "Estimated Dealer Gamma Exposure"
-        )
-
-        ax.legend()
-
-        ax.grid(alpha=0.2)
-
-        st.pyplot(fig)
-
-        plt.close(fig)
-
-    else:
-
-        st.info(
-            "Gamma exposure chart requires "
-            "genuine open-interest data."
-        )
-
-
-# ============================================================
-# TAB 2: LIVE OPTION CHAIN
-# ============================================================
-
-with tab2:
-
-    st.subheader(
-        "InvestRight NIFTY Option Chain"
-    )
-
-    display_columns = [
-        "STRIKE",
-        "TYPE",
-        "LTP",
-        "OI",
-        "IV",
-        "DELTA",
-        "GAMMA",
-        "VEGA",
-        "THETA",
-        "VANNA",
-        "CHARM"
-    ]
-
-    st.dataframe(
-        chain[display_columns],
-        use_container_width=True,
-        hide_index=True
-    )
-
-
-# ============================================================
-# TAB 3: MARKET COMMENTARY
-# ============================================================
-
-with tab3:
-
-    st.subheader(
-        "NIFTY 50 Market Structure Commentary"
-    )
-
-    st.write(
-        f"NIFTY 50 is quoted at ₹{spot:,.2f} "
-        f"using the InvestRight market-data response."
-    )
-
-    st.write(
-        f"The selected option expiry is "
-        f"{expiry:%d %B %Y}."
-    )
-
-    if complete_oi:
-
-        if net_gex > 0:
-
-            st.info(
-                "The hypothetical dealer book has "
-                "positive net gamma exposure. "
-                "Under delta-neutral hedging "
-                "assumptions, this could create "
-                "countercyclical hedging pressure."
-            )
-
-        elif net_gex < 0:
-
-            st.warning(
-                "The hypothetical dealer book has "
-                "negative net gamma exposure. "
-                "Under delta-neutral hedging "
-                "assumptions, this could reinforce "
-                "underlying price movements."
-            )
-
-        else:
-
-            st.info(
-                "Estimated aggregate dealer gamma "
-                "exposure is approximately neutral."
-            )
-
-        st.write(
-            f"Call gamma concentration: "
-            f"{call_wall:,.0f}"
-        )
-
-        st.write(
-            f"Put gamma concentration: "
-            f"{put_wall:,.0f}"
-        )
-
-    else:
-
-        st.write(
-            "Dealer-positioning commentary is "
-            "unavailable because complete open "
-            "interest was not returned."
-        )
-
-    st.warning(
-        "Dealer positioning is estimated under "
-        "assumed long-call and short-put positions. "
-        "Actual dealer inventories are not "
-        "observable from public option-chain data."
-    )
-
-
-# ============================================================
-# END OF APPLICATION
-# ============================================================
-
-st.divider()
-
-st.caption(
-    "NIFTY 50 Trading Engine | "
-    "HDFC Securities InvestRight API | "
-    "Quantitative Research Prototype | "
-    "Not Investment Advice"
-)
+    for _, row in
