@@ -1,6 +1,7 @@
 # ============================================================
 # NIFTY 50 QUANTITATIVE TRADING ENGINE
-# Yahoo Finance Research Edition
+# YAHOO FINANCE RESEARCH EDITION
+# INDIA STANDARD TIME (IST)
 # ============================================================
 
 import streamlit as st
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 
 # ============================================================
-# 1. CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -43,7 +44,46 @@ st.caption(
 
 
 # ============================================================
-# 2. DOWNLOAD NIFTY DATA
+# 2. IST TIME FUNCTIONS
+# ============================================================
+
+def current_ist():
+
+    return datetime.now(IST)
+
+
+def format_market_date(timestamp):
+
+    timestamp = pd.Timestamp(timestamp)
+
+    if timestamp.tzinfo is not None:
+
+        timestamp = timestamp.tz_convert(IST)
+
+    return timestamp.strftime(
+        "%d %B %Y"
+    )
+
+
+def format_ist_datetime(timestamp):
+
+    timestamp = pd.Timestamp(timestamp)
+
+    if timestamp.tzinfo is None:
+
+        timestamp = timestamp.tz_localize(IST)
+
+    else:
+
+        timestamp = timestamp.tz_convert(IST)
+
+    return timestamp.strftime(
+        "%d %b %Y, %I:%M:%S %p IST"
+    )
+
+
+# ============================================================
+# 3. FETCH NIFTY DATA
 # ============================================================
 
 @st.cache_data(ttl=300)
@@ -99,7 +139,7 @@ def fetch_nifty_data(period, interval):
 
 
 # ============================================================
-# 3. TECHNICAL INDICATORS
+# 4. TECHNICAL INDICATORS
 # ============================================================
 
 def calculate_indicators(df, interval):
@@ -107,8 +147,6 @@ def calculate_indicators(df, interval):
     result = df.copy()
 
     close = result["Close"]
-
-    # Moving averages
 
     result["SMA20"] = (
         close.rolling(20).mean()
@@ -121,8 +159,6 @@ def calculate_indicators(df, interval):
     result["SMA200"] = (
         close.rolling(200).mean()
     )
-
-    # Exponential moving averages
 
     result["EMA12"] = (
         close.ewm(
@@ -137,8 +173,6 @@ def calculate_indicators(df, interval):
             adjust=False
         ).mean()
     )
-
-    # MACD
 
     result["MACD"] = (
         result["EMA12"]
@@ -158,8 +192,6 @@ def calculate_indicators(df, interval):
         result["MACD"]
         - result["MACD_SIGNAL"]
     )
-
-    # RSI using Wilder-style smoothing
 
     delta = close.diff()
 
@@ -198,13 +230,9 @@ def calculate_indicators(df, interval):
         "RSI"
     ] = 50
 
-    # Log returns
-
     result["LOG_RETURN"] = np.log(
         close / close.shift(1)
     )
-
-    # Annualised historical volatility
 
     periods_per_year = (
         52 if interval == "1wk" else 252
@@ -217,8 +245,6 @@ def calculate_indicators(df, interval):
         * np.sqrt(periods_per_year)
         * 100
     )
-
-    # Bollinger bands
 
     rolling_std = (
         close.rolling(20).std()
@@ -238,7 +264,7 @@ def calculate_indicators(df, interval):
 
 
 # ============================================================
-# 4. BLACK-SCHOLES-MERTON MODEL
+# 5. BLACK-SCHOLES-MERTON
 # ============================================================
 
 def bsm_metrics(
@@ -253,8 +279,7 @@ def bsm_metrics(
     if min(S, K, T, sigma) <= 0:
 
         raise ValueError(
-            "Spot, strike, time and volatility "
-            "must be positive."
+            "Invalid Black-Scholes inputs."
         )
 
     sqrt_T = np.sqrt(T)
@@ -264,29 +289,21 @@ def bsm_metrics(
         + (r + 0.5 * sigma**2) * T
     ) / (sigma * sqrt_T)
 
-    d2 = (
-        d1 - sigma * sqrt_T
-    )
+    d2 = d1 - sigma * sqrt_T
 
     pdf = norm.pdf(d1)
 
     gamma = (
-        pdf
-        / (S * sigma * sqrt_T)
+        pdf / (S * sigma * sqrt_T)
     )
 
     vega = (
         S * pdf * sqrt_T / 100
     )
 
-    # Vanna: derivative of delta with
-    # respect to volatility.
-
     vanna = (
         -pdf * d2 / sigma
     )
-
-    # Time derivative of d1
 
     dd1_dT = (
         (r + 0.5 * sigma**2)
@@ -295,9 +312,6 @@ def bsm_metrics(
         np.log(S / K)
         / (2 * sigma * T**1.5)
     )
-
-    # Calendar-time charm:
-    # derivative of delta as expiry approaches.
 
     charm = (
         -pdf * dd1_dT / 365
@@ -361,7 +375,7 @@ def bsm_metrics(
 
 
 # ============================================================
-# 5. IMPLIED VOLATILITY SOLVER
+# 6. IMPLIED VOLATILITY SOLVER
 # ============================================================
 
 def solve_iv(
@@ -404,7 +418,7 @@ def solve_iv(
 
 
 # ============================================================
-# 6. HYPOTHETICAL OPTIONS SCENARIO
+# 7. HYPOTHETICAL OPTION CHAIN
 # ============================================================
 
 def build_scenario_chain(
@@ -430,9 +444,7 @@ def build_scenario_chain(
         strike_step
     )
 
-    T = (
-        days_to_expiry / 365
-    )
+    T = days_to_expiry / 365
 
     rows = []
 
@@ -472,7 +484,7 @@ def build_scenario_chain(
 
 
 # ============================================================
-# 7. EXPOSURE CALCULATIONS
+# 8. DEALER EXPOSURE SCENARIO
 # ============================================================
 
 def calculate_exposures(
@@ -481,10 +493,6 @@ def calculate_exposures(
 ):
 
     result = chain.copy()
-
-    # Illustrative assumption only:
-    # positive call exposure and
-    # negative put exposure.
 
     result["DEALER_SIGN"] = np.where(
         result["TYPE"] == "CE",
@@ -515,7 +523,7 @@ def calculate_exposures(
 
 
 # ============================================================
-# 8. GAMMA FLIP
+# 9. GAMMA FLIP
 # ============================================================
 
 def calculate_gamma_flip(
@@ -594,7 +602,7 @@ def calculate_gamma_flip(
 
 
 # ============================================================
-# 9. SIDEBAR CONTROLS
+# 10. SIDEBAR
 # ============================================================
 
 st.sidebar.header(
@@ -672,14 +680,14 @@ risk_free_rate = st.sidebar.number_input(
 ) / 100
 
 call_oi = st.sidebar.number_input(
-    "Hypothetical Call OI (Contracts)",
+    "Hypothetical Call OI",
     min_value=0,
     value=10000,
     step=1000
 )
 
 put_oi = st.sidebar.number_input(
-    "Hypothetical Put OI (Contracts)",
+    "Hypothetical Put OI",
     min_value=0,
     value=10000,
     step=1000
@@ -694,24 +702,20 @@ lot_size = st.sidebar.number_input(
 
 
 # ============================================================
-# 10. FETCH YAHOO FINANCE DATA
+# 11. FETCH MARKET DATA
 # ============================================================
 
 try:
 
-    with st.spinner(
-        "Loading NIFTY market data..."
-    ):
+    market = fetch_nifty_data(
+        period,
+        interval
+    )
 
-        market = fetch_nifty_data(
-            period,
-            interval
-        )
-
-        market = calculate_indicators(
-            market,
-            interval
-        )
+    market = calculate_indicators(
+        market,
+        interval
+    )
 
 except Exception as error:
 
@@ -723,7 +727,39 @@ except Exception as error:
 
 
 # ============================================================
-# 11. MARKET SUMMARY
+# 12. IST MARKET INFORMATION
+# ============================================================
+
+latest_market_bar = (
+    market.index[-1]
+)
+
+latest_trading_date = format_market_date(
+    latest_market_bar
+)
+
+dashboard_refresh_time = format_ist_datetime(
+    current_ist()
+)
+
+st.caption(
+    f"📅 Latest Available Trading Session: "
+    f"{latest_trading_date} (IST)"
+)
+
+st.caption(
+    f"🕒 Dashboard Refreshed: "
+    f"{dashboard_refresh_time}"
+)
+
+st.caption(
+    "Daily and weekly candles represent trading "
+    "periods, not exact last-trade timestamps."
+)
+
+
+# ============================================================
+# 13. MARKET SUMMARY
 # ============================================================
 
 spot = float(
@@ -756,11 +792,6 @@ hv = market["HV20"].iloc[-1]
 sma20 = market["SMA20"].iloc[-1]
 
 sma50 = market["SMA50"].iloc[-1]
-
-st.caption(
-    "Latest available market bar: "
-    f"{market.index[-1]}"
-)
 
 a, b, c, d = st.columns(4)
 
@@ -803,7 +834,7 @@ d.metric(
 
 
 # ============================================================
-# 12. BUILD HYPOTHETICAL OPTION CHAIN
+# 14. BUILD OPTIONS SCENARIO
 # ============================================================
 
 try:
@@ -852,7 +883,7 @@ except Exception as error:
 
 
 # ============================================================
-# 13. DASHBOARD TABS
+# 15. DASHBOARD TABS
 # ============================================================
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
@@ -1063,7 +1094,7 @@ with tab3:
     )
 
     st.caption(
-        "Vega is per 1 volatility-percentage-point "
+        "Vega is per one volatility-percentage-point "
         "change. Theta and Charm are expressed "
         "per calendar day."
     )
@@ -1082,8 +1113,7 @@ with tab4:
     st.warning(
         "GEX and DEX are scenario calculations. "
         "They use assumed open interest and "
-        "assumed dealer positions, not observed "
-        "market positioning."
+        "assumed dealer positions."
     )
 
     a, b = st.columns(2)
@@ -1152,10 +1182,10 @@ with tab5:
     )
 
     st.warning(
-        "The values below are hypothetical. "
-        "Actual Call Walls, Put Walls and dealer "
-        "Gamma Flip require genuine options "
-        "open interest and market data."
+        "These values are hypothetical. "
+        "Actual Call Walls, Put Walls and "
+        "dealer Gamma Flip require genuine "
+        "options open interest and market data."
     )
 
     if np.isfinite(gamma_flip):
@@ -1176,13 +1206,6 @@ with tab5:
         "A gamma flip is a modelled underlying "
         "price at which aggregate signed gamma "
         "exposure changes sign."
-    )
-
-    st.write(
-        "Under the current uniform-OI scenario, "
-        "the resulting exposure levels are "
-        "sensitive to the assumptions entered "
-        "in the sidebar."
     )
 
     st.info(
@@ -1207,14 +1230,17 @@ with tab6:
         f"{spot:,.2f}"
     )
 
+    st.write(
+        f"Trading session: "
+        f"{latest_trading_date} (IST)"
+    )
+
     if np.isfinite(change_pct):
 
         st.write(
             f"Change from previous available bar: "
             f"{change_pct:+.2f}%."
         )
-
-    # RSI commentary
 
     if np.isfinite(rsi):
 
@@ -1241,8 +1267,6 @@ with tab6:
                 "RSI is between 30 and 70."
             )
 
-    # Moving average commentary
-
     if (
         np.isfinite(sma20)
         and np.isfinite(sma50)
@@ -1251,16 +1275,16 @@ with tab6:
         if spot > sma20 and spot > sma50:
 
             st.success(
-                "NIFTY is trading above both "
-                "the 20-period and 50-period "
+                "NIFTY is above both its "
+                "20-period and 50-period "
                 "moving averages."
             )
 
         elif spot < sma20 and spot < sma50:
 
             st.warning(
-                "NIFTY is trading below both "
-                "the 20-period and 50-period "
+                "NIFTY is below both its "
+                "20-period and 50-period "
                 "moving averages."
             )
 
@@ -1271,8 +1295,6 @@ with tab6:
                 "20-period and 50-period "
                 "moving averages."
             )
-
-    # MACD commentary
 
     macd = market["MACD"].iloc[-1]
 
@@ -1290,8 +1312,6 @@ with tab6:
             "MACD is below its signal line."
         )
 
-    # Volatility commentary
-
     if np.isfinite(hv):
 
         st.write(
@@ -1307,7 +1327,7 @@ with tab6:
     )
 
     st.write(
-        "The Black-Scholes model provides "
+        "The Black-Scholes-Merton model provides "
         "theoretical option values and Greeks "
         "under the selected assumptions."
     )
@@ -1326,7 +1346,7 @@ with tab6:
 
 
 # ============================================================
-# 14. DOWNLOAD DATA
+# 16. DOWNLOAD DATA
 # ============================================================
 
 st.divider()
@@ -1347,12 +1367,13 @@ st.download_button(
 
 
 # ============================================================
-# 15. FOOTER
+# 17. FOOTER
 # ============================================================
 
 st.caption(
     "NIFTY 50 Quantitative Trading Engine | "
     "Yahoo Finance via yfinance | "
     "Research Prototype | "
+    "All displayed refresh times use IST | "
     "Not Investment Advice"
 )
